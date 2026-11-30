@@ -3939,12 +3939,9 @@ pub const Setup = extern struct {
     max_keycode: u8,
     unused2: u32,
 
+    /// The fewest bytes the setup reply can have after Setup.
     pub fn required(setup: *const Setup) u35 {
-        // The first 8 bytes of Setup are the common reply header, which
-        // Source does not count in its word_count tracking. Use
-        // @sizeOf(Setup) - 8 to match what Source considers "taken".
-        return (@sizeOf(Setup) - 8) +|
-            @as(u35, setup.vendor_len) +|
+        return @as(u35, setup.vendor_len) +|
             @as(u35, pad4Len(@truncate(setup.vendor_len))) +|
             (@sizeOf(Format) *| @as(u35, setup.format_count)) +|
             (@sizeOf(ScreenHeader) *| @as(u35, setup.root_screen_count));
@@ -4107,7 +4104,7 @@ pub const Source = struct {
 
     const State = union(enum) {
         kind,
-        second: ServerMsgKind,
+        second: struct { kind: ServerMsgKind, send_event: bool },
         reply: ReplyState,
         err,
     };
@@ -4188,8 +4185,17 @@ pub const Source = struct {
         std.debug.assert(source.state == .kind);
         const byte = try source.reader.takeByte();
         const kind: ServerMsgKind = .fromU7(@truncate(byte));
-        source.state = .{ .second = kind };
+        source.state = .{ .second = .{ .kind = kind, .send_event = (byte & 0x80) != 0 } };
         return kind;
+    }
+
+    /// Whether a client sent the message readKind returned with SendEvent.
+    /// Call it before reading the rest of the message.
+    pub fn sendEvent(source: *const Source) bool {
+        return switch (source.state) {
+            .second => |second| second.send_event,
+            .kind, .reply, .err => unreachable,
+        };
     }
 
     /// Returns a formatter that will read the next message (or the rest of the current) and write
@@ -4228,8 +4234,8 @@ pub const Source = struct {
     pub fn discardRemaining(source: *Source) error{ ReadFailed, EndOfStream, Protocol }!void {
         switch (source.state) {
             .kind => return,
-            .second => |kind| {
-                switch (kind) {
+            .second => |second| {
+                switch (second.kind) {
                     .Reply => {
                         _ = try source.read2(.Reply);
                         try source.discardRemaining();
@@ -4239,7 +4245,7 @@ pub const Source = struct {
                         try source.discardRemaining();
                     },
                     else => {
-                        const size: usize = switch (kind) {
+                        const size: usize = switch (second.kind) {
                             inline else => |_, tag| @sizeOf(@field(servermsg, @tagName(tag))),
                         };
                         try source.reader.discardAll(size - 1);
@@ -4262,7 +4268,7 @@ pub const Source = struct {
     pub fn read2(source: *Source, comptime category: ServerMsgCategory) error{ ReadFailed, EndOfStream, Protocol }!@field(servermsg, @tagName(category)) {
         const kind = switch (source.state) {
             .kind, .reply, .err => unreachable,
-            .second => |k| k,
+            .second => |second| second.kind,
         };
         std.debug.assert(@as(ServerMsgCategory, kind) == category);
         var result: @field(servermsg, @tagName(category)) = undefined;
@@ -4569,7 +4575,7 @@ fn readFormat(source: *Source, writer: *std.Io.Writer) (error{WriteFailed} || Re
     std.debug.assert(source.reader.buffer.len > 0);
     const msg_kind: ServerMsgKind = switch (source.state) {
         .kind => try source.readKind(),
-        .second => |kind| kind,
+        .second => |second| second.kind,
         .reply => .Reply,
         .err => {
             try writer.print("error reading from server", .{});
@@ -4593,7 +4599,7 @@ fn readFormat(source: *Source, writer: *std.Io.Writer) (error{WriteFailed} || Re
         .Reply, .GenericEvent => {
             switch (source.state) {
                 .kind => unreachable,
-                .second => |kind| switch (kind) {
+                .second => |second| switch (second.kind) {
                     .Reply => _ = try source.read2(.Reply),
                     .GenericEvent => _ = try source.read2(.GenericEvent),
                     else => unreachable,

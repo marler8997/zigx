@@ -320,8 +320,6 @@ test "VisualType.findMatchingVisualType" {
 
 test "minimal setup reply (1 format, 1 screen, 1 depth, 1 visual)" {
     // A minimal X server with just one format, one screen, one depth, one visual.
-    // This exercises the edge case where Setup.required() over-counts by 8
-    // because it includes @sizeOf(Setup) instead of @sizeOf(Setup) - 8.
     const minimal_serialized = comptime std.mem.toBytes(x11.Format{
         .depth = 24,
         .bits_per_pixel = 32,
@@ -361,6 +359,44 @@ test "minimal setup reply (1 format, 1 screen, 1 depth, 1 visual)" {
     });
 
     const buffer = setupReply(&minimal_serialized, .{
+        .vendor = "test",
+    }, .{
+        .root_screen_count = 1,
+        .format_count = 1,
+    });
+    var buffer_reader: std.Io.Reader = .fixed(&buffer);
+    const setup = try x11.readSetupSuccess(&buffer_reader);
+    var source: x11.Source = .initFinishSetup(&buffer_reader, &setup);
+
+    _ = try x11.draft.readSetupDynamic(&source, &setup, .{ .log_vendor = false });
+}
+
+test "setup reply with only the bytes Setup.required counts" {
+    const serialized = comptime std.mem.toBytes(x11.Format{
+        .depth = 24,
+        .bits_per_pixel = 32,
+        .scanline_pad = 32,
+        ._ = .{ 0, 0, 0, 0, 0 },
+    }) ++ std.mem.toBytes(x11.ScreenHeader{
+        .root = @fromBackingInt(@intCast(1)),
+        .colormap = @fromBackingInt(@intCast(2)),
+        .white_pixel = 0x00ffffff,
+        .black_pixel = 0,
+        .input_masks = 0,
+        .pixel_width = 800,
+        .pixel_height = 600,
+        .mm_width = 200,
+        .mm_height = 150,
+        .min_installed_maps = 1,
+        .max_installed_maps = 1,
+        .root_visual = @fromBackingInt(@intCast(33)),
+        .backing_stores = 0,
+        .save_unders = 0,
+        .root_depth = 24,
+        .allowed_depth_count = 0,
+    });
+
+    const buffer = setupReply(&serialized, .{
         .vendor = "test",
     }, .{
         .root_screen_count = 1,
@@ -509,6 +545,16 @@ test "discardRemaining after read2" {
         }
         try source.discardRemaining();
         std.debug.assert(source.state == .kind);
+    }
+}
+test "sendEvent" {
+    for (0..256) |kind| {
+        var buffer: [32]u8 = @splat(0);
+        buffer[0] = @intCast(kind);
+        var buffer_reader: std.Io.Reader = .fixed(&buffer);
+        var source: x11.Source = .initAfterSetup(&buffer_reader);
+        _ = try source.readKind();
+        try std.testing.expectEqual(kind >= 0x80, source.sendEvent());
     }
 }
 test "readFmt" {
