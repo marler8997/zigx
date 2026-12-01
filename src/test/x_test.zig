@@ -557,44 +557,251 @@ test "sendEvent" {
         try std.testing.expectEqual(kind >= 0x80, source.sendEvent());
     }
 }
-fn keyboardMappingReply(comptime keysyms: [4]u32) [32 + 16]u8 {
-    var reply: [32 + 16]u8 = undefined;
+/// A reply to the first request, with the given values after its 32-byte header.
+fn replyBytes(flexible: u8, comptime T: type, comptime values: []const T) [32 + values.len * @sizeOf(T)]u8 {
+    var reply: [32 + values.len * @sizeOf(T)]u8 = undefined;
     reply[0] = 1; // reply
-    reply[1] = keysyms.len; // keysyms per keycode
+    reply[1] = flexible;
     std.mem.writeInt(u16, reply[2..4], 1, builtin.cpu.arch.endian()); // sequence
-    std.mem.writeInt(u32, reply[4..8], keysyms.len, builtin.cpu.arch.endian()); // 4-byte units after 32
-    for (keysyms, 0..) |keysym, i| {
-        std.mem.writeInt(u32, reply[32 + 4 * i ..][0..4], keysym, builtin.cpu.arch.endian());
+    std.mem.writeInt(u32, reply[4..8], @divExact(values.len * @sizeOf(T), 4), builtin.cpu.arch.endian());
+    for (values, 0..) |value, i| {
+        std.mem.writeInt(T, reply[32 + @sizeOf(T) * i ..][0..@sizeOf(T)], value, builtin.cpu.arch.endian());
     }
     return reply;
 }
-// XF86Search (Escape in its low 16 bits), U+0101, Escape, a
-const keymap_keysyms = [4]u32{ 0x1008ff1b, 0x1000101, 0xff1b, 0x61 };
-
-test "keymap.Full keeps 32-bit keysyms" {
+fn readKeymap(keysyms_per_keycode: u8, comptime keysyms: []const u32) !x11.keymap.Full {
     var request_buffer: [8]u8 = undefined;
     var request_writer: std.Io.Writer = .fixed(&request_buffer);
     var sink: x11.RequestSink = .{ .writer = &request_writer };
-    var reply = keyboardMappingReply(keymap_keysyms);
+    var reply = replyBytes(keysyms_per_keycode, u32, keysyms);
     var reply_reader: std.Io.Reader = .fixed(&reply);
     var source: x11.Source = .initAfterSetup(&reply_reader);
-    const keymap: x11.keymap.Full = try .initSynchronous(&sink, &source, try .init(8, 8));
-    for (keymap_keysyms, 0..) |keysym, mod| {
-        try testing.expectEqual(keysym, @backingInt(try keymap.getKeysym(8, @fromBackingInt(@intCast(mod)))));
+    const max_keycode: u8 = @intCast(7 + @divExact(keysyms.len, keysyms_per_keycode));
+    return .initSynchronous(&sink, &source, try .init(8, max_keycode));
+}
+fn readModifierMap(keycodes_per_modifier: u8, comptime keycodes: []const u8) !x11.keymap.ModifierMap {
+    var request_buffer: [4]u8 = undefined;
+    var request_writer: std.Io.Writer = .fixed(&request_buffer);
+    var sink: x11.RequestSink = .{ .writer = &request_writer };
+    var reply = replyBytes(keycodes_per_modifier, u8, keycodes);
+    var reply_reader: std.Io.Reader = .fixed(&reply);
+    var source: x11.Source = .initAfterSetup(&reply_reader);
+    return .initSynchronous(&sink, &source);
+}
+const ks = struct {
+    const A = 0x41;
+    const a = 0x61;
+    const one = 0x31;
+    const exclam = 0x21;
+    const cyrillic_EF = 0x6e6;
+    const cyrillic_ef = 0x6c6;
+    const escape = 0xff1b;
+    const f1 = 0xffbe;
+    const kp_home = 0xff95;
+    const kp_7 = 0xffb7;
+    const mode_switch = 0xff7e;
+    const num_lock = 0xff7f;
+    const caps_lock = 0xffe5;
+    const shift_lock = 0xffe6;
+    const iso_lock = 0xfe01;
+    const idotless = 0x2b9;
+    // in the vendor keypad range
+    const vendor_kp = 0x1100ff01;
+    const void_symbol = 0xffffff;
+    // Escape in its low 16 bits
+    const xf86_search = 0x1008ff1b;
+};
+const mod_shift: u8 = 0x01;
+const mod_lock: u8 = 0x02;
+const mod_mod1: u8 = 0x08;
+const mod_mod2: u8 = 0x10;
+const mod_mod5: u8 = 0x80;
+
+fn expectKeysyms(expected: [4]u32, actual: [4]x11.charset.Combined) !void {
+    for (expected, actual) |e, a| try testing.expectEqual(e, @backingInt(a));
+}
+
+test "keymap.Full keeps 32-bit keysyms" {
+    const keymap = try readKeymap(4, &.{ ks.xf86_search, 0x1000101, ks.escape, ks.a });
+    try expectKeysyms(.{ ks.xf86_search, 0x1000101, ks.escape, ks.a }, keymap.array[0]);
+}
+
+test "keymap.Full fills in short lists and groups" {
+    const keymap = try readKeymap(5, &.{
+        ks.a,        0,         0,              0, 0,
+        ks.one,      ks.exclam, 0,              0, 0,
+        ks.a,        ks.A,      ks.cyrillic_ef, 0, 0,
+        ks.escape,   0,         0,              0, ks.f1,
+        0,           0,         0,              0, 0,
+        ks.num_lock, 0,         0,              0, ks.mode_switch,
+        ks.iso_lock, 0,         0,              0, 0,
+    });
+    try expectKeysyms(.{ ks.a, ks.A, ks.a, ks.A }, keymap.array[0]);
+    try expectKeysyms(.{ ks.one, ks.exclam, ks.one, ks.exclam }, keymap.array[1]);
+    try expectKeysyms(.{ ks.a, ks.A, ks.cyrillic_ef, ks.cyrillic_EF }, keymap.array[2]);
+    try expectKeysyms(.{ ks.escape, ks.escape, 0, 0 }, keymap.array[3]);
+    try expectKeysyms(.{ 0, 0, 0, 0 }, keymap.array[4]);
+    try testing.expectEqual(x11.keymap.Full.Roles{}, keymap.roles[0]);
+    try testing.expectEqual(x11.keymap.Full.Roles{ .num_lock = true, .mode_switch = true }, keymap.roles[5]);
+    try testing.expectEqual(x11.keymap.Full.Roles{ .caps_lock = true }, keymap.roles[6]);
+}
+
+test "keymap.ModifierMap" {
+    const map = try readModifierMap(2, &.{
+        50, 62, // Shift
+        66, 0, // Lock
+        37, 105, // Control
+        64, 0, // Mod1
+        77, 0, // Mod2
+        0, 0, // Mod3
+        133, 64, // Mod4
+        203, 0, // Mod5
+    });
+    try testing.expectEqual(mod_shift, map.keycode_modifiers[50 - 8]);
+    try testing.expectEqual(mod_shift, map.keycode_modifiers[62 - 8]);
+    try testing.expectEqual(mod_lock, map.keycode_modifiers[66 - 8]);
+    try testing.expectEqual(0x04, map.keycode_modifiers[105 - 8]);
+    try testing.expectEqual(mod_mod1 | 0x40, map.keycode_modifiers[64 - 8]);
+    try testing.expectEqual(mod_mod2, map.keycode_modifiers[77 - 8]);
+    try testing.expectEqual(mod_mod5, map.keycode_modifiers[203 - 8]);
+    try testing.expectEqual(0, map.keycode_modifiers[9 - 8]);
+}
+
+test "keymap.Modifiers" {
+    var keymap: x11.keymap.Full = .{ .array = @splat(@splat(.void)), .roles = @splat(.{}) };
+    var map: x11.keymap.ModifierMap = .{ .keycode_modifiers = @splat(0) };
+    keymap.roles[0] = .{ .mode_switch = true };
+    map.keycode_modifiers[0] = mod_mod5 | 0x20;
+    keymap.roles[1] = .{ .num_lock = true };
+    map.keycode_modifiers[1] = mod_mod2;
+    // only Mod1 to Mod5 can be NumLock
+    keymap.roles[2] = .{ .num_lock = true };
+    map.keycode_modifiers[2] = mod_shift;
+    // Lock isn't CapsLock when Caps_Lock isn't attached to it
+    keymap.roles[3] = .{ .caps_lock = true };
+    map.keycode_modifiers[3] = mod_mod1;
+    try testing.expectEqual(x11.keymap.Modifiers{ .group = mod_mod5 | 0x20, .num_lock = mod_mod2, .lock = .none }, x11.keymap.Modifiers.init(&keymap, &map));
+
+    keymap.roles[4] = .{ .shift_lock = true };
+    map.keycode_modifiers[4] = mod_lock;
+    try testing.expectEqual(.shift_lock, x11.keymap.Modifiers.init(&keymap, &map).lock);
+    // CapsLock wins, before or after ShiftLock
+    for ([_]usize{ 3, 5 }) |index| {
+        keymap.roles[index] = .{ .caps_lock = true };
+        map.keycode_modifiers[index] = mod_lock;
+        try testing.expectEqual(.caps_lock, x11.keymap.Modifiers.init(&keymap, &map).lock);
+        map.keycode_modifiers[index] = 0;
+    }
+}
+
+test "keymap.Full.getKeysym" {
+    var keymap: x11.keymap.Full = .{ .array = @splat(@splat(.void)), .roles = @splat(.{}) };
+    for ([_][4]u32{
+        .{ ks.a, ks.A, ks.cyrillic_ef, ks.cyrillic_EF },
+        .{ ks.kp_home, ks.kp_7, ks.kp_home, ks.kp_7 },
+        .{ ks.one, ks.exclam, ks.one, ks.exclam },
+        .{ ks.void_symbol, ks.void_symbol, ks.void_symbol, ks.void_symbol },
+        .{ ks.idotless, ks.A + 8, ks.idotless, ks.A + 8 },
+        .{ ks.kp_home, ks.vendor_kp, ks.kp_home, ks.vendor_kp },
+    }, 0..) |keysyms, i| {
+        for (keysyms, 0..) |keysym, j| keymap.array[i][j] = @fromBackingInt(keysym);
+    }
+    const Case = struct { keycode: u8, state: u8, lock: x11.keymap.Modifiers.Lock, expected: u32 };
+    for ([_]Case{
+        .{ .keycode = 8, .state = 0, .lock = .caps_lock, .expected = ks.a },
+        .{ .keycode = 8, .state = mod_shift, .lock = .caps_lock, .expected = ks.A },
+        .{ .keycode = 8, .state = mod_mod5, .lock = .caps_lock, .expected = ks.cyrillic_ef },
+        .{ .keycode = 8, .state = mod_mod5 | mod_shift, .lock = .caps_lock, .expected = ks.cyrillic_EF },
+        // only the group modifier selects group 2
+        .{ .keycode = 8, .state = mod_mod1, .lock = .caps_lock, .expected = ks.a },
+        .{ .keycode = 8, .state = mod_mod2, .lock = .caps_lock, .expected = ks.a },
+        .{ .keycode = 8, .state = mod_lock, .lock = .caps_lock, .expected = ks.A },
+        .{ .keycode = 8, .state = mod_lock | mod_shift, .lock = .caps_lock, .expected = ks.A },
+        .{ .keycode = 8, .state = mod_lock | mod_mod5, .lock = .caps_lock, .expected = ks.cyrillic_EF },
+        .{ .keycode = 10, .state = mod_lock, .lock = .caps_lock, .expected = ks.one },
+        .{ .keycode = 10, .state = mod_lock | mod_shift, .lock = .caps_lock, .expected = ks.exclam },
+        .{ .keycode = 8, .state = mod_lock, .lock = .shift_lock, .expected = ks.A },
+        .{ .keycode = 10, .state = mod_lock, .lock = .shift_lock, .expected = ks.exclam },
+        .{ .keycode = 10, .state = mod_lock | mod_shift, .lock = .shift_lock, .expected = ks.exclam },
+        .{ .keycode = 8, .state = mod_lock, .lock = .none, .expected = ks.a },
+        .{ .keycode = 10, .state = mod_lock, .lock = .none, .expected = ks.one },
+        .{ .keycode = 9, .state = 0, .lock = .caps_lock, .expected = ks.kp_home },
+        .{ .keycode = 9, .state = mod_shift, .lock = .caps_lock, .expected = ks.kp_7 },
+        .{ .keycode = 9, .state = mod_mod2, .lock = .caps_lock, .expected = ks.kp_7 },
+        .{ .keycode = 9, .state = mod_mod2 | mod_shift, .lock = .caps_lock, .expected = ks.kp_home },
+        .{ .keycode = 9, .state = mod_mod2 | mod_lock, .lock = .caps_lock, .expected = ks.kp_7 },
+        .{ .keycode = 9, .state = mod_mod2 | mod_lock, .lock = .shift_lock, .expected = ks.kp_home },
+        // idotless has no case pair, CapsLock gives its key's I
+        .{ .keycode = 12, .state = 0, .lock = .caps_lock, .expected = ks.idotless },
+        .{ .keycode = 12, .state = mod_lock, .lock = .caps_lock, .expected = ks.A + 8 },
+        .{ .keycode = 12, .state = mod_lock | mod_shift, .lock = .caps_lock, .expected = ks.A + 8 },
+        .{ .keycode = 13, .state = 0, .lock = .caps_lock, .expected = ks.kp_home },
+        .{ .keycode = 13, .state = mod_mod2, .lock = .caps_lock, .expected = ks.vendor_kp },
+        // VoidSymbol is NoSymbol
+        .{ .keycode = 11, .state = 0, .lock = .caps_lock, .expected = 0 },
+    }) |case| {
+        const modifiers: x11.keymap.Modifiers = .{ .group = mod_mod5, .num_lock = mod_mod2, .lock = case.lock };
+        const state: x11.KeyButtonMask = @bitCast(@as(u16, case.state));
+        const keysym = try keymap.getKeysym(case.keycode, state, modifiers);
+        testing.expectEqual(case.expected, @backingInt(keysym)) catch |err| {
+            std.debug.print("keycode {} state 0x{x} lock {t}\n", .{ case.keycode, case.state, case.lock });
+            return err;
+        };
+    }
+    try testing.expectError(error.KeycodeTooSmall, keymap.getKeysym(7, @bitCast(@as(u16, 0)), .{ .group = 0, .num_lock = 0, .lock = .none }));
+}
+
+test "keymap.convertCase" {
+    for ([_][3]u32{
+        .{ ks.a, ks.a, ks.A },
+        .{ ks.A, ks.a, ks.A },
+        .{ ks.one, ks.one, ks.one },
+        .{ 0xc0, 0xe0, 0xc0 }, // Agrave
+        .{ 0xff, 0xff, 0x13be }, // ydiaeresis, Ydiaeresis
+        .{ 0xb5, 0xb5, 0x7cc }, // mu, Greek_MU
+        .{ 0xdf, 0xdf, 0x1001e9e }, // ssharp, U+1E9E
+        .{ 0x1a1, 0x1b1, 0x1a1 }, // Aogonek
+        .{ 0x1b3, 0x1b3, 0x1a3 }, // lstroke
+        .{ 0x2a1, 0x2b1, 0x2a1 }, // Hstroke
+        .{ 0x3bd, 0x3bf, 0x3bd }, // ENG
+        .{ ks.cyrillic_ef, ks.cyrillic_ef, ks.cyrillic_EF },
+        .{ 0x6b1, 0x6a1, 0x6b1 }, // Serbian_DJE
+        .{ 0x7f3, 0x7f3, 0x7d2 }, // Greek_finalsmallsigma, Greek_SIGMA
+        .{ 0x7b6, 0x7b6, 0x7b6 }, // Greek_iotaaccentdieresis
+        .{ 0x13bc, 0x13bd, 0x13bc }, // OE
+        .{ 0x13be, 0xff, 0x13be }, // Ydiaeresis
+        .{ 0x1000101, 0x1000101, 0x1000100 }, // U+0101
+        .{ 0x1000130, ks.a + 8, 0x1000130 }, // U+0130, i
+        .{ 0x1001e9e, 0xdf, 0x1001e9e }, // U+1E9E, ssharp
+        .{ 0x10003c3, 0x10003c3, 0x10003a3 }, // U+03C3
+        .{ 0x1010400, 0x1010428, 0x1010400 }, // U+10400
+        .{ ks.escape, ks.escape, ks.escape },
+        .{ ks.xf86_search, ks.xf86_search, ks.xf86_search },
+    }) |case| {
+        const result = x11.keymap.convertCase(@fromBackingInt(case[0]));
+        testing.expectEqual(case[1], @backingInt(result.lower)) catch |err| {
+            std.debug.print("lower of 0x{x}\n", .{case[0]});
+            return err;
+        };
+        testing.expectEqual(case[2], @backingInt(result.upper)) catch |err| {
+            std.debug.print("upper of 0x{x}\n", .{case[0]});
+            return err;
+        };
     }
 }
 
 test "KeyboardMappingIterator keeps 32-bit keysyms" {
+    const keysyms = [_]u32{ ks.xf86_search, 0x1000101, ks.escape, ks.a };
     var request_buffer: [8]u8 = undefined;
     var request_writer: std.Io.Writer = .fixed(&request_buffer);
     var sink: x11.RequestSink = .{ .writer = &request_writer };
-    var reply = keyboardMappingReply(keymap_keysyms);
+    var reply = replyBytes(keysyms.len, u32, &keysyms);
     var reply_reader: std.Io.Reader = .fixed(&reply);
     var source: x11.Source = .initAfterSetup(&reply_reader);
     var it = try x11.synchronousGetKeyboardMapping(&sink, &source, try .init(8, 8));
     const syms = try it.readSyms(&source);
-    try testing.expectEqual(keymap_keysyms.len, syms.len);
-    for (keymap_keysyms, syms) |expected, sym| {
+    try testing.expectEqual(keysyms.len, syms.len);
+    for (keysyms, syms) |expected, sym| {
         try testing.expectEqual(expected, @backingInt(sym));
     }
 }
