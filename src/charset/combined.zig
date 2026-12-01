@@ -1,5 +1,5 @@
 const Charset = @import("../charset.zig").Charset;
-pub const Combined = enum(u16) {
+pub const Combined = enum(u32) {
     void = 0,
     latin_space = (@as(u16, @intCast(@backingInt(Charset.latin1))) << 8) | 32,
     latin_exclamation_point = (@as(u16, @intCast(@backingInt(Charset.latin1))) << 8) | 33,
@@ -1156,8 +1156,11 @@ pub const Combined = enum(u16) {
     kbd_delete_rubout = (@as(u16, @intCast(@backingInt(Charset.keyboard))) << 8) | 255,
     _,
 
-    pub fn charset(self: Combined) Charset {
-        return @fromBackingInt(@intCast(0xff & (@backingInt(self) >> 8)));
+    /// null for keysyms outside the charsets, like Unicode and vendor keysyms
+    pub fn charset(self: Combined) ?Charset {
+        const backing = @backingInt(self);
+        if (backing > 0xffff) return null;
+        return .fromInt(@intCast(backing >> 8));
     }
     pub fn code(self: Combined) u8 {
         return @intCast(@backingInt(self) & 0xff);

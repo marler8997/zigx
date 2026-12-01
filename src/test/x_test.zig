@@ -557,6 +557,53 @@ test "sendEvent" {
         try std.testing.expectEqual(kind >= 0x80, source.sendEvent());
     }
 }
+fn keyboardMappingReply(comptime keysyms: [4]u32) [32 + 16]u8 {
+    var reply: [32 + 16]u8 = undefined;
+    reply[0] = 1; // reply
+    reply[1] = keysyms.len; // keysyms per keycode
+    std.mem.writeInt(u16, reply[2..4], 1, builtin.cpu.arch.endian()); // sequence
+    std.mem.writeInt(u32, reply[4..8], keysyms.len, builtin.cpu.arch.endian()); // 4-byte units after 32
+    for (keysyms, 0..) |keysym, i| {
+        std.mem.writeInt(u32, reply[32 + 4 * i ..][0..4], keysym, builtin.cpu.arch.endian());
+    }
+    return reply;
+}
+// XF86Search (Escape in its low 16 bits), U+0101, Escape, a
+const keymap_keysyms = [4]u32{ 0x1008ff1b, 0x1000101, 0xff1b, 0x61 };
+
+test "keymap.Full keeps 32-bit keysyms" {
+    var request_buffer: [8]u8 = undefined;
+    var request_writer: std.Io.Writer = .fixed(&request_buffer);
+    var sink: x11.RequestSink = .{ .writer = &request_writer };
+    var reply = keyboardMappingReply(keymap_keysyms);
+    var reply_reader: std.Io.Reader = .fixed(&reply);
+    var source: x11.Source = .initAfterSetup(&reply_reader);
+    const keymap: x11.keymap.Full = try .initSynchronous(&sink, &source, try .init(8, 8));
+    for (keymap_keysyms, 0..) |keysym, mod| {
+        try testing.expectEqual(keysym, @backingInt(try keymap.getKeysym(8, @fromBackingInt(@intCast(mod)))));
+    }
+}
+
+test "KeyboardMappingIterator keeps 32-bit keysyms" {
+    var request_buffer: [8]u8 = undefined;
+    var request_writer: std.Io.Writer = .fixed(&request_buffer);
+    var sink: x11.RequestSink = .{ .writer = &request_writer };
+    var reply = keyboardMappingReply(keymap_keysyms);
+    var reply_reader: std.Io.Reader = .fixed(&reply);
+    var source: x11.Source = .initAfterSetup(&reply_reader);
+    var it = try x11.synchronousGetKeyboardMapping(&sink, &source, try .init(8, 8));
+    const syms = try it.readSyms(&source);
+    try testing.expectEqual(keymap_keysyms.len, syms.len);
+    for (keymap_keysyms, syms) |expected, sym| {
+        try testing.expectEqual(expected, @backingInt(sym));
+    }
+}
+
+test "Combined.charset" {
+    try testing.expectEqual(x11.charset.Charset.keyboard, x11.charset.Combined.kbd_escape.charset());
+    try testing.expectEqual(null, @as(x11.charset.Combined, @fromBackingInt(0x1008ff1b)).charset());
+}
+
 test "readFmt" {
     for (0..256) |kind| {
         var buffer: [32]u8 = @splat(0);

@@ -5716,7 +5716,7 @@ pub const KeyboardMappingIterator = struct {
     pub fn readSyms(self: *KeyboardMappingIterator, source: *Source) ![]charset.Combined {
         for (0..self.syms_per_keycode) |index| {
             const keysym_u32 = try source.takeReplyInt(u32);
-            self.syms_buffer[index] = @fromBackingInt(@intCast(@as(u16, @truncate(keysym_u32))));
+            self.syms_buffer[index] = @fromBackingInt(keysym_u32);
         }
         return self.syms_buffer[0..self.syms_per_keycode];
     }

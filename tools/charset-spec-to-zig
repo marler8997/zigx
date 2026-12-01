@@ -212,7 +212,7 @@ with open(os.path.join(repo_dir, "src", "charset.zig"), "w") as zig_charset_file
 
 with open(os.path.join(zig_charset_dir, "combined.zig"), "w") as out_file:
     out_file.write("const Charset = @import(\"../charset.zig\").Charset;\n")
-    out_file.write("pub const Combined = enum(u16) {\n")
+    out_file.write("pub const Combined = enum(u32) {\n")
     out_file.write("    void = 0,\n")
     for charset in charsets:
         for keysym in charset.keysyms:
@@ -220,8 +220,11 @@ with open(os.path.join(zig_charset_dir, "combined.zig"), "w") as out_file:
                 charset.combined_prefix, keysym.combined_name, charset.name, keysym.code))
     out_file.write("    _,\n")
     out_file.write("""
-    pub fn charset(self: Combined) Charset {
-        return @fromBackingInt(@intCast(0xff & (@backingInt(self) >> 8)));
+    /// null for keysyms outside the charsets, like Unicode and vendor keysyms
+    pub fn charset(self: Combined) ?Charset {
+        const backing = @backingInt(self);
+        if (backing > 0xffff) return null;
+        return .fromInt(@intCast(backing >> 8));
     }
     pub fn code(self: Combined) u8 {
         return @intCast(@backingInt(self) & 0xff);

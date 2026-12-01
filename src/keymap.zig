@@ -35,7 +35,7 @@ pub const Full = struct {
             for (0..reply.flexible) |index| {
                 const keysym_u32 = try source.takeReplyInt(u32);
                 if (index < 4) {
-                    keymap.array[keycode - 8][index] = @fromBackingInt(@intCast(@as(u16, @truncate(keysym_u32))));
+                    keymap.array[keycode - 8][index] = @fromBackingInt(keysym_u32);
                 }
             }
         }
