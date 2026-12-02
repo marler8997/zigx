@@ -48,6 +48,7 @@ pub const sync = @compileError("todo");
 pub const video = @compileError("todo");
 pub const vmc = @compileError("todo");
 pub const dri = @compileError("todo");
+pub const dri3 = @import("x/dri3.zig");
 pub const present = @import("x/present.zig");
 pub const res = @compileError("todo");
 pub const record = @compileError("todo");
@@ -69,6 +70,7 @@ test {
     // us to make the `x_test` import public.
     _ = x_test;
     _ = IdRange;
+    _ = dri3;
 }
 
 pub const TcpBasePort = 6000;
@@ -5557,6 +5559,24 @@ pub const stage3 = struct {
         unused: [15]u8,
     };
     comptime {
+        std.debug.assert(@sizeOf(dri3_QueryVersion) == 24);
+    }
+    pub const dri3_QueryVersion = extern struct {
+        major: u32,
+        minor: u32,
+        unused: [16]u8,
+    };
+    comptime {
+        std.debug.assert(@sizeOf(dri3_GetSupportedModifiers) == 24);
+    }
+    pub const dri3_GetSupportedModifiers = extern struct {
+        window_modifier_count: u32,
+        screen_modifier_count: u32,
+        unused: [16]u8,
+        // followed by LISTofCARD64 window modifiers, then LISTofCARD64
+        // screen modifiers
+    };
+    comptime {
         std.debug.assert(@sizeOf(present_CompleteNotify) == 28);
     }
     pub const present_CompleteNotify = extern struct {
@@ -5589,6 +5609,7 @@ pub const Read3Header = enum {
     GetImage, // 73
 
     render_QueryPictFormats,
+    dri3_GetSupportedModifiers,
     pub fn Type(self: Read3Header) type {
         return switch (self) {
             inline else => |tag| @field(stage3, @tagName(tag)),
@@ -5608,6 +5629,7 @@ const Read3Full = enum {
     composite_QueryVersion,
     fixes_QueryVersion,
     shm_QueryVersion,
+    dri3_QueryVersion,
     present_CompleteNotify,
     present_IdleNotify,
     pub fn Type(self: Read3Full) type {

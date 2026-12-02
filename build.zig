@@ -21,6 +21,7 @@ const examples = [_]Example{
     // ordered by what's easier to test first
     .{ .name = "getserverfontnames" },
     .{ .name = "queryfont" },
+    .{ .name = "dri3" },
     .{ .name = "hello" },
     .{ .name = "graphics" },
     .{ .name = "fontviewer" },
