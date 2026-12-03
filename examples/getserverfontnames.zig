@@ -18,14 +18,13 @@ pub fn main(init: std.process.Init.Minimal) !void {
         };
         std.log.info("setup reply {f}", .{setup});
         var source: x11.Source = .initFinishSetup(&socket_reader.interface, &setup);
-        const screen = (x11.draft.readSetupDynamic(&source, &setup, .{}) catch |err| switch (err) {
-            error.ReadFailed => return socket_reader.err.?,
-            error.EndOfStream, error.Protocol => |e| return e,
-        }) orelse {
-            std.log.err("no screen?", .{});
-            std.process.exit(0xff);
-        };
-        _ = screen;
+        {
+            var setup_reader: x11.SetupReader = .init(&setup);
+            setup_reader.discardRemaining(&source) catch |err| switch (err) {
+                error.ReadFailed => return socket_reader.err.?,
+                error.EndOfStream => |e| return e,
+            };
+        }
         break :blk socket_reader.stream;
     };
     defer x11.disconnect(io, stream);

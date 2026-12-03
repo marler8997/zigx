@@ -100,15 +100,6 @@ pub fn main(init: std.process.Init.Minimal) !void {
     };
     var source: x11.Source = .initFinishSetup(&socket_reader.interface, &setup);
     std.log.info("setup reply {f}", .{setup});
-    try source.requireReplyAtLeast(setup.required());
-    {
-        var used = false;
-        const fmt = source.fmtReplyData(setup.vendor_len, &used);
-        x11.log.info("vendor '{f}'", .{fmt});
-        std.debug.assert(used == true);
-    }
-    try source.replyDiscard(x11.pad4Len(@truncate(setup.vendor_len)));
-
     const screen, const image_format = blk: {
         const image_endian: Endian = switch (setup.image_byte_order) {
             .lsb_first => .little,
@@ -121,43 +112,29 @@ pub fn main(init: std.process.Init.Minimal) !void {
 
         var formats_buf: [std.math.maxInt(u8)]x11.Format = undefined;
         const formats = formats_buf[0..setup.format_count];
-        for (formats, 0..) |*format, i| {
-            try source.readReply(std.mem.asBytes(format));
-            std.log.info(
-                "format[{}] depth={} bpp={} scanlinepad={}",
-                .{ i, format.depth, format.bits_per_pixel, format.scanline_pad },
-            );
-        }
-
         var first_screen: ?x11.ScreenHeader = null;
-
-        for (0..setup.root_screen_count) |screen_index| {
-            try source.requireReplyAtLeast(@sizeOf(x11.ScreenHeader));
-            var screen_header: x11.ScreenHeader = undefined;
-            try source.readReply(std.mem.asBytes(&screen_header));
-            std.log.info("screen {} | {}", .{ screen_index, screen_header });
-            if (first_screen == null) {
-                first_screen = screen_header;
-            }
-            try source.requireReplyAtLeast(@as(u35, screen_header.allowed_depth_count) * @sizeOf(x11.ScreenDepth));
-            for (0..screen_header.allowed_depth_count) |depth_index| {
-                var depth: x11.ScreenDepth = undefined;
-                try source.readReply(std.mem.asBytes(&depth));
-                try source.requireReplyAtLeast(@as(u35, depth.visual_type_count) * @sizeOf(x11.VisualType));
-                std.log.info("screen {} | depth {} | {}", .{ screen_index, depth_index, depth });
-                for (0..depth.visual_type_count) |visual_index| {
-                    var visual: x11.VisualType = undefined;
-                    try source.readReply(std.mem.asBytes(&visual));
-                    if (false) std.log.info("screen {} | depth {} | visual {} | {}\n", .{ screen_index, depth_index, visual_index, visual });
-                }
-            }
-        }
-
-        const remaining = source.replyRemainingSize();
-        if (remaining != 0) {
-            x11.log.err("setup reply had an extra {} bytes", .{remaining});
-            return error.Protocol;
-        }
+        var setup_reader: x11.SetupReader = .init(&setup);
+        while (try setup_reader.next(&source)) |item| switch (item) {
+            .vendor => |vendor| {
+                // if info logging is off this reads nothing, next() discards the vendor string
+                var used = false;
+                std.log.info("vendor '{f}'", .{source.fmtReplyData(vendor.len, &used)});
+            },
+            .format => |f| {
+                formats[f.index] = f.format;
+                std.log.info(
+                    "format[{}] depth={} bpp={} scanlinepad={}",
+                    .{ f.index, f.format.depth, f.format.bits_per_pixel, f.format.scanline_pad },
+                );
+            },
+            .screen => |s| {
+                std.log.info("screen {} | {}", .{ s.index, s.header });
+                if (s.index == 0) first_screen = s.header;
+            },
+            .depth => |d| std.log.info("screen {} | depth {} | {}", .{ d.screen_index, d.index, d.header }),
+            .visual => {},
+        };
+        try setup_reader.discardRemaining(&source);
 
         const screen = first_screen orelse {
             std.log.err("no screen?", .{});

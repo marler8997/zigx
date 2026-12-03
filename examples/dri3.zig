@@ -26,12 +26,23 @@ pub fn main(init: std.process.Init.Minimal) !void {
             error.EndOfStream, error.Protocol => |e| return e,
         };
         var source: x11.Source = .initFinishSetup(&socket_reader.interface, &setup);
-        const screen = (x11.draft.readSetupDynamic(&source, &setup, .{}) catch |err| switch (err) {
-            error.ReadFailed => return socket_reader.err.?,
-            error.EndOfStream, error.Protocol => |e| return e,
-        }) orelse {
-            std.log.err("no screen?", .{});
-            std.process.exit(0xff);
+        const screen = screen_blk: {
+            var setup_reader: x11.SetupReader = .init(&setup);
+            const first_screen: x11.ScreenHeader = while (setup_reader.next(&source) catch |err| switch (err) {
+                error.ReadFailed => return socket_reader.err.?,
+                error.EndOfStream, error.Protocol => |e| return e,
+            }) |item| switch (item) {
+                .screen => |s| break s.header,
+                else => {},
+            } else {
+                std.log.err("no screen?", .{});
+                std.process.exit(0xff);
+            };
+            setup_reader.discardRemaining(&source) catch |err| switch (err) {
+                error.ReadFailed => return socket_reader.err.?,
+                error.EndOfStream => |e| return e,
+            };
+            break :screen_blk first_screen;
         };
         break :blk .{ socket_reader.stream, screen.root, screen.root_depth };
     };

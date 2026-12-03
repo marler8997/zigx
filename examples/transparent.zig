@@ -36,20 +36,45 @@ pub fn main(init: std.process.Init.Minimal) !void {
         };
         std.log.info("setup reply {f}", .{setup});
         var source: x11.Source = .initFinishSetup(&socket_reader.interface, &setup);
-        var on_visual: OnVisual = .{};
-        const screen = (x11.draft.readSetupDynamic(&source, &setup, .{
-            .on_visual = &on_visual.base,
-        }) catch |err| switch (err) {
-            error.ReadFailed => return socket_reader.err.?,
-            error.EndOfStream, error.Protocol => |e| return e,
-        }) orelse {
-            std.log.err("no screen?", .{});
-            std.process.exit(0xff);
+        const screen: x11.ScreenHeader, const transparent_visual: x11.Visual = setup_blk: {
+            var first_screen: ?x11.ScreenHeader = null;
+            var found_visual: ?x11.Visual = null;
+            var setup_reader: x11.SetupReader = .init(&setup);
+            while (setup_reader.next(&source) catch |err| switch (err) {
+                error.ReadFailed => return socket_reader.err.?,
+                error.EndOfStream, error.Protocol => |e| return e,
+            }) |item| switch (item) {
+                .vendor, .format, .depth => {},
+                .screen => |s| {
+                    std.log.info("screen {} | {}", .{ s.index, s.header });
+                    if (s.index == 0) first_screen = s.header;
+                },
+                .visual => |v| {
+                    logVisual(v.screen_index, v.depth, v.index, &v.visual);
+                    if (found_visual == null and
+                        v.screen_index == 0 and
+                        v.depth == 32 and
+                        isTransparentCompatible(&v.visual))
+                    {
+                        found_visual = v.visual.id;
+                    }
+                },
+            };
+            setup_reader.discardRemaining(&source) catch |err| switch (err) {
+                error.ReadFailed => return socket_reader.err.?,
+                error.EndOfStream => |e| return e,
+            };
+            break :setup_blk .{
+                first_screen orelse {
+                    std.log.err("no screen?", .{});
+                    std.process.exit(0xff);
+                },
+                found_visual orelse {
+                    std.log.info("no visual compatible with transparency", .{});
+                    std.process.exit(0xff);
+                },
+            };
         };
-        if (on_visual.transparent_visual == .copy_from_parent) {
-            std.log.info("no visual compatible with transparency", .{});
-            std.process.exit(0xff);
-        }
         const id_range = try x11.IdRange.init(setup.resource_id_base, setup.resource_id_mask);
         if (id_range.capacity() < Ids.needed_capacity) {
             std.log.err("X server id range capacity {} is less than needed {}", .{ id_range.capacity(), Ids.needed_capacity });
@@ -59,7 +84,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
             socket_reader.stream,
             .{ .range = id_range },
             screen.root,
-            on_visual.transparent_visual,
+            transparent_visual,
         };
     };
     defer x11.disconnect(io, stream);
@@ -184,49 +209,32 @@ const Fixes = union(enum) {
     },
 };
 
-const OnVisual = struct {
-    base: x11.draft.OnVisual = .{ .func = onVisual },
-    transparent_visual: x11.Visual = .copy_from_parent,
-    fn onVisual(
-        base: *x11.draft.OnVisual,
-        screen_index: u8,
-        depth: u8,
-        visual_index: u16,
-        visual: *const x11.VisualType,
-    ) void {
-        std.log.info(
-            "X11 Visual screen[{}] depth {} visual[{}] id={} class={f} bits-per-ch={} map_cnt={} red=0x{x} grn=0x{x} blu=0x{x}",
-            .{
-                screen_index,
-                depth,
-                visual_index,
-                @backingInt(visual.id),
-                x11.fmtEnum(visual.class),
-                visual.bits_per_rgb_value,
-                visual.colormap_entries,
-                visual.red_mask,
-                visual.green_mask,
-                visual.blue_mask,
-            },
-        );
+fn logVisual(screen_index: u8, depth: u8, visual_index: u16, visual: *const x11.VisualType) void {
+    std.log.info(
+        "X11 Visual screen[{}] depth {} visual[{}] id={} class={f} bits-per-ch={} map_cnt={} red=0x{x} grn=0x{x} blu=0x{x}",
+        .{
+            screen_index,
+            depth,
+            visual_index,
+            @backingInt(visual.id),
+            x11.fmtEnum(visual.class),
+            visual.bits_per_rgb_value,
+            visual.colormap_entries,
+            visual.red_mask,
+            visual.green_mask,
+            visual.blue_mask,
+        },
+    );
+}
 
-        const on: *OnVisual = @fieldParentPtr("base", base);
-
-        if (on.transparent_visual == .copy_from_parent) {
-            if (screen_index == 0 and
-                depth == 32 and
-                visual.class == .true_color and
-                visual.bits_per_rgb_value == 8 and
-                visual.colormap_entries == 256 and
-                visual.red_mask == 0xff0000 and
-                visual.green_mask == 0xff00 and
-                visual.blue_mask == 0xff)
-            {
-                on.transparent_visual = visual.id;
-            }
-        }
-    }
-};
+fn isTransparentCompatible(visual: *const x11.VisualType) bool {
+    return visual.class == .true_color and
+        visual.bits_per_rgb_value == 8 and
+        visual.colormap_entries == 256 and
+        visual.red_mask == 0xff0000 and
+        visual.green_mask == 0xff00 and
+        visual.blue_mask == 0xff;
+}
 
 const FontDims = struct {
     width: u8,

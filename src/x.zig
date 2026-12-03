@@ -4093,12 +4093,222 @@ pub fn readSetupSuccess(reader: *std.Io.Reader) error{ ReadFailed, EndOfStream, 
     std.debug.assert(reader.buffer[reader.seek] == 1);
     var setup: Setup = undefined;
     try reader.readSliceAll(std.mem.asBytes(&setup));
+    // word_count counts the reply's words after its first 8 bytes, which
+    // includes the rest of Setup; a reply must also have data after Setup
+    const setup_words = @divExact(@sizeOf(Setup) - 8, 4);
+    if (setup.word_count <= setup_words) {
+        log.err("setup reply is {} words but needs more than the {} of its Setup header", .{ setup.word_count, setup_words });
+        return error.Protocol;
+    }
     if (setup.version_major != 11) {
         log.err("expected major version 11 but got {}", .{setup.version_major});
         return error.Protocol;
     }
     return setup;
 }
+
+/// Reads the parts of the setup reply that follow the Setup header, in order:
+/// the vendor string, the formats, then each screen followed by its depths,
+/// each depth followed by its visuals. Every count arrives in an item before
+/// the items it counts (format_count/root_screen_count in Setup,
+/// allowed_depth_count in each screen header, visual_type_count in each depth),
+/// so a caller can size storage when it reaches the header.
+///
+/// ```
+/// var reader: x11.SetupReader = .init(&setup);
+/// while (try reader.next(&source)) |item| switch (item) {
+///     .vendor => |v| std.log.info("vendor is {} bytes", .{v.len}),
+///     .format => |f| std.log.info("format {} depth={}", .{ f.index, f.format.depth }),
+///     .screen => |s| std.log.info("screen {} root={}", .{ s.index, s.header.root }),
+///     .depth => |d| std.log.info("screen {} depth {}", .{ d.screen_index, d.header.depth }),
+///     .visual => |v| std.log.info("visual {} depth {}", .{ v.index, v.depth }),
+/// };
+/// ```
+///
+/// Callers can always call discardRemaining() after their loop: it discards
+/// whatever the loop didn't read, and does nothing if next() already returned
+/// null. Calling next() after the reader ended, or either function after one
+/// returned an error, panics.
+pub const SetupReader = struct {
+    required: u35,
+    vendor_len: u16,
+    format_count: u8,
+    screen_count: u8,
+    state: State = .start,
+
+    pub const Error = error{ ReadFailed, EndOfStream, Protocol };
+
+    pub const Item = union(enum) {
+        /// The vendor string is the next thing in the source. The caller may
+        /// read up to `len` bytes of it from the source (readReply,
+        /// fmtReplyData, streamReply...) before the next call to next(), which
+        /// discards whatever is left of it along with its padding.
+        vendor: struct { len: u16 },
+        format: struct { index: u8, format: Format },
+        screen: struct { index: u8, header: ScreenHeader },
+        depth: struct { screen_index: u8, index: u8, header: ScreenDepth },
+        /// `depth` is the depth's value (header.depth of the depth item), not its index.
+        visual: struct { screen_index: u8, depth_index: u8, depth: u8, index: u16, visual: VisualType },
+    };
+
+    const State = union(enum) {
+        start,
+        /// reply bytes remaining when the vendor item was returned
+        vendor: u35,
+        /// index of the next format
+        format: u8,
+        /// index of the next screen
+        screen: u8,
+        depth: struct { screen_index: u8, count: u8, next: u8 },
+        visual: struct {
+            screen_index: u8,
+            depth_count: u8,
+            depth_index: u8,
+            depth: u8,
+            count: u16,
+            next: u16,
+        },
+        check_end,
+        /// next() returned null or discardRemaining() succeeded
+        ended,
+        /// next() or discardRemaining() returned an error
+        failed,
+    };
+
+    pub fn init(setup: *const Setup) SetupReader {
+        return .{
+            .required = setup.required(),
+            .vendor_len = setup.vendor_len,
+            .format_count = setup.format_count,
+            .screen_count = setup.root_screen_count,
+        };
+    }
+
+    /// Returns null after the last item, once it has checked nothing is left over.
+    pub fn next(r: *SetupReader, source: *Source) Error!?Item {
+        return r.step(source) catch |err| {
+            r.state = .failed;
+            return err;
+        };
+    }
+
+    /// Discards whatever is left of the setup reply, without checking it, and
+    /// ends the reader. Does nothing if the reader already ended.
+    pub fn discardRemaining(r: *SetupReader, source: *Source) error{ ReadFailed, EndOfStream }!void {
+        switch (r.state) {
+            .ended => return,
+            .failed => std.debug.panic("SetupReader.discardRemaining called after the reader returned an error", .{}),
+            else => {},
+        }
+        source.replyDiscard(source.replyRemainingSize()) catch |err| {
+            r.state = .failed;
+            return err;
+        };
+        r.state = .ended;
+    }
+
+    fn step(r: *SetupReader, source: *Source) Error!?Item {
+        switch (r.state) {
+            .ended => std.debug.panic("SetupReader.next called after the reader ended", .{}),
+            .failed => std.debug.panic("SetupReader.next called after the reader returned an error", .{}),
+            else => {},
+        }
+        while (true) {
+            // a copy, because transitions overwrite r.state while reading the old payload
+            const state = r.state;
+            switch (state) {
+                .start => {
+                    // initFinishSetup leaves the source just past the Setup header
+                    std.debug.assert(source.state == .reply and source.state.reply.taken == @sizeOf(Setup) - 8);
+                    try source.requireReplyAtLeast(r.required);
+                    r.state = .{ .vendor = source.replyRemainingSize() };
+                    return .{ .vendor = .{ .len = r.vendor_len } };
+                },
+                .vendor => |remaining_before| {
+                    const taken = remaining_before - source.replyRemainingSize();
+                    if (taken > r.vendor_len) std.debug.panic(
+                        "read {} bytes after the vendor item but the vendor string is only {}",
+                        .{ taken, r.vendor_len },
+                    );
+                    try source.replyDiscard(r.vendor_len - taken + pad4Len(@truncate(r.vendor_len)));
+                    r.state = .{ .format = 0 };
+                },
+                .format => |index| {
+                    if (index == r.format_count) {
+                        r.state = .{ .screen = 0 };
+                        continue;
+                    }
+                    const format = try read(source, Format);
+                    r.state = .{ .format = index + 1 };
+                    return .{ .format = .{ .index = index, .format = format } };
+                },
+                .screen => |index| {
+                    if (index == r.screen_count) {
+                        r.state = .check_end;
+                        continue;
+                    }
+                    const header = try read(source, ScreenHeader);
+                    try source.requireReplyAtLeast(@as(u35, header.allowed_depth_count) * @sizeOf(ScreenDepth));
+                    r.state = .{ .depth = .{ .screen_index = index, .count = header.allowed_depth_count, .next = 0 } };
+                    return .{ .screen = .{ .index = index, .header = header } };
+                },
+                .depth => |d| {
+                    if (d.next == d.count) {
+                        r.state = .{ .screen = d.screen_index + 1 };
+                        continue;
+                    }
+                    const header = try read(source, ScreenDepth);
+                    try source.requireReplyAtLeast(@as(u35, header.visual_type_count) * @sizeOf(VisualType));
+                    r.state = .{ .visual = .{
+                        .screen_index = d.screen_index,
+                        .depth_count = d.count,
+                        .depth_index = d.next,
+                        .depth = header.depth,
+                        .count = header.visual_type_count,
+                        .next = 0,
+                    } };
+                    return .{ .depth = .{ .screen_index = d.screen_index, .index = d.next, .header = header } };
+                },
+                .visual => |v| {
+                    if (v.next == v.count) {
+                        r.state = .{ .depth = .{
+                            .screen_index = v.screen_index,
+                            .count = v.depth_count,
+                            .next = v.depth_index + 1,
+                        } };
+                        continue;
+                    }
+                    const visual = try read(source, VisualType);
+                    r.state.visual.next = v.next + 1;
+                    return .{ .visual = .{
+                        .screen_index = v.screen_index,
+                        .depth_index = v.depth_index,
+                        .depth = v.depth,
+                        .index = v.next,
+                        .visual = visual,
+                    } };
+                },
+                .check_end => {
+                    const remaining = source.replyRemainingSize();
+                    if (remaining != 0) {
+                        log.err("setup reply had an extra {} bytes", .{remaining});
+                        return error.Protocol;
+                    }
+                    r.state = .ended;
+                    return null;
+                },
+                .ended, .failed => unreachable, // checked above
+            }
+        }
+    }
+
+    fn read(source: *Source, comptime T: type) Error!T {
+        try source.requireReplyAtLeast(@sizeOf(T));
+        var value: T = undefined;
+        try source.readReply(std.mem.asBytes(&value));
+        return value;
+    }
+};
 
 pub const Source = struct {
     reader: *std.Io.Reader,

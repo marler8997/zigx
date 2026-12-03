@@ -368,7 +368,8 @@ test "minimal setup reply (1 format, 1 screen, 1 depth, 1 visual)" {
     const setup = try x11.readSetupSuccess(&buffer_reader);
     var source: x11.Source = .initFinishSetup(&buffer_reader, &setup);
 
-    _ = try x11.draft.readSetupDynamic(&source, &setup, .{ .log_vendor = false });
+    var reader: x11.SetupReader = .init(&setup);
+    while (try reader.next(&source)) |_| {}
 }
 
 test "setup reply with only the bytes Setup.required counts" {
@@ -406,7 +407,152 @@ test "setup reply with only the bytes Setup.required counts" {
     const setup = try x11.readSetupSuccess(&buffer_reader);
     var source: x11.Source = .initFinishSetup(&buffer_reader, &setup);
 
-    _ = try x11.draft.readSetupDynamic(&source, &setup, .{ .log_vendor = false });
+    var reader: x11.SetupReader = .init(&setup);
+    while (try reader.next(&source)) |_| {}
+}
+
+fn testScreenHeader(allowed_depth_count: u8) x11.ScreenHeader {
+    return .{
+        .root = @fromBackingInt(@intCast(1)),
+        .colormap = @fromBackingInt(@intCast(2)),
+        .white_pixel = 0x00ffffff,
+        .black_pixel = 0,
+        .input_masks = 0,
+        .pixel_width = 800,
+        .pixel_height = 600,
+        .mm_width = 200,
+        .mm_height = 150,
+        .min_installed_maps = 1,
+        .max_installed_maps = 1,
+        .root_visual = @fromBackingInt(@intCast(33)),
+        .backing_stores = 0,
+        .save_unders = 0,
+        .root_depth = 24,
+        .allowed_depth_count = allowed_depth_count,
+    };
+}
+fn testScreenDepth(depth: u8, visual_type_count: u16) x11.ScreenDepth {
+    return .{ .depth = depth, .unused0 = 0, .visual_type_count = visual_type_count, .unused1 = 0 };
+}
+fn testVisual(id: u32) x11.VisualType {
+    return .{
+        .id = @fromBackingInt(@intCast(id)),
+        .class = .true_color,
+        .bits_per_rgb_value = 8,
+        .colormap_entries = 256,
+        .red_mask = 0x00ff0000,
+        .green_mask = 0x0000ff00,
+        .blue_mask = 0x000000ff,
+        .unused = 0,
+    };
+}
+fn testFormat(depth: u8, bits_per_pixel: u8) x11.Format {
+    return .{ .depth = depth, .bits_per_pixel = bits_per_pixel, .scanline_pad = 32, ._ = .{ 0, 0, 0, 0, 0 } };
+}
+
+test "SetupReader returns every part in order" {
+    const serialized = comptime std.mem.toBytes(testFormat(24, 32)) ++
+        std.mem.toBytes(testFormat(32, 32)) ++
+        std.mem.toBytes(testScreenHeader(2)) ++
+        std.mem.toBytes(testScreenDepth(24, 2)) ++
+        std.mem.toBytes(testVisual(33)) ++
+        std.mem.toBytes(testVisual(34)) ++
+        std.mem.toBytes(testScreenDepth(32, 1)) ++
+        std.mem.toBytes(testVisual(35)) ++
+        std.mem.toBytes(testScreenHeader(0));
+
+    const buffer = setupReply(&serialized, .{
+        .vendor = "zigx!",
+    }, .{
+        .root_screen_count = 2,
+        .format_count = 2,
+    });
+    var buffer_reader: std.Io.Reader = .fixed(&buffer);
+    const setup = try x11.readSetupSuccess(&buffer_reader);
+    var source: x11.Source = .initFinishSetup(&buffer_reader, &setup);
+
+    var reader: x11.SetupReader = .init(&setup);
+    {
+        const item = (try reader.next(&source)).?;
+        try testing.expectEqual(5, item.vendor.len);
+        // read only part of the vendor, next() discards the rest and its padding
+        try testing.expectEqualSlices(u8, "zi", try source.takeReply(2));
+    }
+    {
+        const f = (try reader.next(&source)).?.format;
+        try testing.expectEqual(0, f.index);
+        try testing.expectEqual(24, f.format.depth);
+    }
+    {
+        const f = (try reader.next(&source)).?.format;
+        try testing.expectEqual(1, f.index);
+        try testing.expectEqual(32, f.format.depth);
+    }
+    {
+        const s = (try reader.next(&source)).?.screen;
+        try testing.expectEqual(0, s.index);
+        try testing.expectEqual(2, s.header.allowed_depth_count);
+    }
+    {
+        const d = (try reader.next(&source)).?.depth;
+        try testing.expectEqual(0, d.screen_index);
+        try testing.expectEqual(0, d.index);
+        try testing.expectEqual(24, d.header.depth);
+    }
+    for ([_]u32{ 33, 34 }, 0..) |id, index| {
+        const v = (try reader.next(&source)).?.visual;
+        try testing.expectEqual(0, v.screen_index);
+        try testing.expectEqual(0, v.depth_index);
+        try testing.expectEqual(24, v.depth);
+        try testing.expectEqual(index, v.index);
+        try testing.expectEqual(id, @backingInt(v.visual.id));
+    }
+    {
+        const d = (try reader.next(&source)).?.depth;
+        try testing.expectEqual(0, d.screen_index);
+        try testing.expectEqual(1, d.index);
+        try testing.expectEqual(32, d.header.depth);
+    }
+    {
+        const v = (try reader.next(&source)).?.visual;
+        try testing.expectEqual(0, v.screen_index);
+        try testing.expectEqual(1, v.depth_index);
+        try testing.expectEqual(32, v.depth);
+        try testing.expectEqual(0, v.index);
+        try testing.expectEqual(35, @backingInt(v.visual.id));
+    }
+    {
+        const s = (try reader.next(&source)).?.screen;
+        try testing.expectEqual(1, s.index);
+        try testing.expectEqual(0, s.header.allowed_depth_count);
+    }
+    try testing.expectEqual(null, try reader.next(&source));
+    // does nothing once next() has returned null
+    try reader.discardRemaining(&source);
+}
+
+test "SetupReader.discardRemaining" {
+    const serialized = comptime std.mem.toBytes(testFormat(24, 32)) ++
+        std.mem.toBytes(testScreenHeader(1)) ++
+        std.mem.toBytes(testScreenDepth(24, 1)) ++
+        std.mem.toBytes(testVisual(33));
+    const buffer = setupReply(&serialized, .{
+        .vendor = "test",
+    }, .{
+        .root_screen_count = 1,
+        .format_count = 1,
+    });
+    var buffer_reader: std.Io.Reader = .fixed(&buffer);
+    const setup = try x11.readSetupSuccess(&buffer_reader);
+    var source: x11.Source = .initFinishSetup(&buffer_reader, &setup);
+
+    var reader: x11.SetupReader = .init(&setup);
+    try testing.expect((try reader.next(&source)).? == .vendor);
+    try testing.expect((try reader.next(&source)).? == .format);
+    try testing.expect((try reader.next(&source)).? == .screen);
+    try reader.discardRemaining(&source);
+    try testing.expectEqual(0, source.replyRemainingSize());
+    try testing.expectEqual(0, buffer_reader.bufferedLen());
 }
 
 fn takeXauthEntry(reader: *x11.AuthReader) error{ ReadFailed, EndOfStream }!?Auth {
