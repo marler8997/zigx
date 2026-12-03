@@ -3669,6 +3669,37 @@ pub const ServerMsgKind = union(enum) {
     }
 };
 
+/// The size of the server message `buffered` starts with, or null if too
+/// little of it is buffered to tell.
+pub fn serverMsgSize(buffered: []const u8) ?u35 {
+    if (buffered.len == 0) return null;
+    return switch (ServerMsgKind.fromU7(@truncate(buffered[0]))) {
+        .Reply, .GenericEvent => {
+            if (buffered.len < 8) return null;
+            return 32 + 4 * @as(u35, std.mem.readInt(u32, buffered[4..8], native_endian));
+        },
+        else => 32,
+    };
+}
+
+test serverMsgSize {
+    var msg: [32]u8 = @splat(0);
+    try std.testing.expectEqual(null, serverMsgSize(msg[0..0]));
+    msg[0] = ServerMsgKind.toByte(.Expose);
+    try std.testing.expectEqual(32, serverMsgSize(msg[0..1]));
+    // sent with SendEvent
+    msg[0] = 0x80 | ServerMsgKind.toByte(.ClientMessage);
+    try std.testing.expectEqual(32, serverMsgSize(msg[0..1]));
+    for ([_]ServerMsgKind{ .Reply, .GenericEvent }) |kind| {
+        msg[0] = kind.toByte();
+        std.mem.writeInt(u32, msg[4..8], 3, native_endian);
+        try std.testing.expectEqual(null, serverMsgSize(msg[0..7]));
+        try std.testing.expectEqual(44, serverMsgSize(msg[0..8]));
+        std.mem.writeInt(u32, msg[4..8], std.math.maxInt(u32), native_endian);
+        try std.testing.expectEqual(32 + 4 * @as(u35, std.math.maxInt(u32)), serverMsgSize(&msg));
+    }
+}
+
 test "ServerMsgKind fromByte" {
     for (0..255) |value| {
         const kind = ServerMsgKind.fromU7(@truncate(value));
