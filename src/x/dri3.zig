@@ -55,6 +55,35 @@ pub fn queryVersion(
     sink.sequence +%= 1;
 }
 
+/// Asks for an fd of the DRM device the server renders with on the drawable's
+/// screen, for a client to render for it on the same one. provider is a RandR
+/// provider, or 0 for the screen's. The fd comes with the reply, which a
+/// client reads with recvmsg: its header's second byte is the number of fds,
+/// 1, and its 24 bytes after the header are unused.
+pub fn open(
+    sink: *x11.RequestSink,
+    ext_opcode: u8,
+    drawable: x11.Drawable,
+    provider: u32,
+) error{WriteFailed}!void {
+    const msg_len =
+        2 // extension and command opcodes
+        + 2 // request length
+        + 4 // drawable
+        + 4 // provider
+    ;
+    var offset: usize = 0;
+    try x11.writeAll(sink.writer, &offset, &[_]u8{
+        ext_opcode,
+        @backingInt(Opcode.open),
+    });
+    try x11.writeInt(sink.writer, &offset, u16, msg_len >> 2);
+    try x11.writeInt(sink.writer, &offset, u32, @backingInt(drawable));
+    try x11.writeInt(sink.writer, &offset, u32, provider);
+    std.debug.assert(offset == msg_len);
+    sink.sequence +%= 1;
+}
+
 /// Asks for the format modifiers the server takes dma-bufs of the depth and
 /// bits per pixel with, for pixmaps presented into the window. The reply,
 /// stage3.dri3_GetSupportedModifiers, is followed by the window's modifiers,
