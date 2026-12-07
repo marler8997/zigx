@@ -745,6 +745,29 @@ test "KeyboardMappingIterator keeps 32-bit keysyms" {
     }
 }
 
+test "ChangeKeyboardMapping" {
+    var request_buffer: [24]u8 = undefined;
+    var request_writer: std.Io.Writer = .fixed(&request_buffer);
+    var sink: x11.RequestSink = .{ .writer = &request_writer };
+    var syms: [keymap_keysyms.len]x11.charset.Combined = undefined;
+    for (&syms, keymap_keysyms) |*sym, keysym| sym.* = @fromBackingInt(keysym);
+    // 2 keycodes of 2 keysyms each
+    try sink.ChangeKeyboardMapping(8, 2, &syms);
+    try testing.expectEqual(1, sink.sequence);
+    var expected: [24]u8 = undefined;
+    expected[0] = 100; // opcode
+    expected[1] = 2; // keycode count
+    std.mem.writeInt(u16, expected[2..4], expected.len / 4, builtin.cpu.arch.endian());
+    expected[4] = 8; // first keycode
+    expected[5] = 2; // keysyms per keycode
+    expected[6] = 0; // unused
+    expected[7] = 0; // unused
+    for (keymap_keysyms, 0..) |keysym, i| {
+        std.mem.writeInt(u32, expected[8 + 4 * i ..][0..4], keysym, builtin.cpu.arch.endian());
+    }
+    try testing.expectEqualSlices(u8, &expected, request_writer.buffered());
+}
+
 test "Combined.charset" {
     try testing.expectEqual(x11.charset.Charset.keyboard, x11.charset.Combined.kbd_escape.charset());
     try testing.expectEqual(null, @as(x11.charset.Combined, @fromBackingInt(0x1008ff1b)).charset());

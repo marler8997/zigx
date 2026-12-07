@@ -2310,6 +2310,35 @@ pub const RequestSink = struct {
         sink.sequence +%= 1;
     }
 
+    /// Sets the keysyms of syms.len / syms_per_keycode keycodes from
+    /// first_keycode. The server sends MappingNotify to every client, even
+    /// when the keysyms are the ones the keycodes had.
+    pub fn ChangeKeyboardMapping(
+        sink: *RequestSink,
+        first_keycode: u8,
+        syms_per_keycode: u8,
+        syms: []const charset.Combined,
+    ) error{WriteFailed}!void {
+        std.debug.assert(syms.len % syms_per_keycode == 0);
+        const keycode_count: u8 = @intCast(syms.len / syms_per_keycode);
+        const msg_len = 8 + 4 * syms.len;
+        var offset: usize = 0;
+        try writeAll(sink.writer, &offset, &[_]u8{
+            @backingInt(Opcode.change_keyboard_mapping),
+            keycode_count,
+        });
+        try writeInt(sink.writer, &offset, u16, @intCast(msg_len >> 2));
+        try writeAll(sink.writer, &offset, &[_]u8{
+            first_keycode,
+            syms_per_keycode,
+            0, // unused
+            0, // unused
+        });
+        for (syms) |sym| try writeInt(sink.writer, &offset, u32, @backingInt(sym));
+        std.debug.assert(offset == msg_len);
+        sink.sequence +%= 1;
+    }
+
     pub fn GetKeyboardMapping(
         sink: *RequestSink,
         first_keycode: u8,
@@ -2698,6 +2727,7 @@ pub const Opcode = enum(u8) {
     create_colormap = 78,
     free_colormap = 79,
     query_extension = 98,
+    change_keyboard_mapping = 100,
     get_keyboard_mapping = 101,
 };
 
