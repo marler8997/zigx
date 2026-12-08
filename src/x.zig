@@ -2339,6 +2339,18 @@ pub const RequestSink = struct {
         sink.sequence +%= 1;
     }
 
+    pub fn GetInputFocus(sink: *RequestSink) error{WriteFailed}!void {
+        const msg_len = 4;
+        var offset: usize = 0;
+        try writeAll(sink.writer, &offset, &[_]u8{
+            @backingInt(Opcode.get_input_focus),
+            0, // unused
+        });
+        try writeInt(sink.writer, &offset, u16, msg_len >> 2);
+        std.debug.assert(offset == msg_len);
+        sink.sequence +%= 1;
+    }
+
     pub fn GetKeyboardMapping(
         sink: *RequestSink,
         first_keycode: u8,
@@ -2703,6 +2715,7 @@ pub const Opcode = enum(u8) {
     grab_pointer = 26,
     ungrab_pointer = 27,
     warp_pointer = 41,
+    get_input_focus = 43,
     open_font = 45,
     close_font = 46,
     query_font = 47,
