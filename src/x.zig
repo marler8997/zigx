@@ -1477,7 +1477,7 @@ pub const RequestSink = struct {
         sink.sequence +%= 1;
     }
 
-    pub fn ChangeWindowAttributes(sink: *RequestSink, window_id: Window, options: window.Options) error{WriteFailed}!void {
+    pub fn ChangeWindowAttributes(sink: *RequestSink, window_id: Window, options: window.ChangeOptions) error{WriteFailed}!void {
         const msg = inspectChangeWindowAttributes(&options);
         var offset: usize = 0;
         try writeAll(sink.writer, &offset, &[_]u8{
@@ -1487,9 +1487,9 @@ pub const RequestSink = struct {
         try writeInt(sink.writer, &offset, u16, @intCast(msg.len >> 2));
         try writeInt(sink.writer, &offset, u32, @backingInt(window_id));
         try writeInt(sink.writer, &offset, u32, @bitCast(msg.option_mask));
-        inline for (@typeInfo(window.Options).@"struct".field_names) |field_name| {
-            if (!isDefaultValue(&options, field_name)) {
-                try writeInt(sink.writer, &offset, u32, optionToU32(@field(options, field_name)));
+        inline for (@typeInfo(window.ChangeOptions).@"struct".field_names) |field_name| {
+            if (@field(options, field_name)) |value| {
+                try writeInt(sink.writer, &offset, u32, optionToU32(value));
             }
         }
         std.debug.assert(msg.len == offset);
@@ -2910,6 +2910,24 @@ pub const window = struct {
         colormap: Colormap = .copy_from_parent,
         cursor: Cursor = .none,
     };
+
+    pub const ChangeOptions = struct {
+        bg_pixmap: ?BgPixmap = null,
+        bg_pixel: ?u32 = null,
+        border_pixmap: ?BorderPixmap = null,
+        border_pixel: ?u32 = null,
+        bit_gravity: ?BitGravity = null,
+        win_gravity: ?WinGravity = null,
+        backing_store: ?BackingStore = null,
+        backing_planes: ?u32 = null,
+        backing_pixel: ?u32 = null,
+        override_redirect: ?bool = null,
+        save_under: ?bool = null,
+        event_mask: ?EventMask = null,
+        dont_propagate: ?u32 = null,
+        colormap: ?Colormap = null,
+        cursor: ?Cursor = null,
+    };
 };
 
 pub const CreateWindowArgs = struct {
@@ -2950,7 +2968,7 @@ fn inspectCreateWindow(options: *const window.Options) struct {
     return .{ .len = len, .option_mask = option_mask };
 }
 
-fn inspectChangeWindowAttributes(options: *const window.Options) struct {
+fn inspectChangeWindowAttributes(options: *const window.ChangeOptions) struct {
     len: u18,
     option_mask: window.OptionMask,
 } {
@@ -2962,8 +2980,8 @@ fn inspectChangeWindowAttributes(options: *const window.Options) struct {
     ;
     var len: u18 = non_option_len;
     var option_mask: window.OptionMask = .{};
-    inline for (@typeInfo(window.Options).@"struct".field_names) |field_name| {
-        if (!isDefaultValue(options, field_name)) {
+    inline for (@typeInfo(window.ChangeOptions).@"struct".field_names) |field_name| {
+        if (@field(options, field_name) != null) {
             @field(option_mask, field_name) = 1;
             len += 4;
         }
@@ -2979,7 +2997,7 @@ pub const change_window_attributes = struct {
         + 4 // window options value-mask
     ;
     pub const max_len = non_option_len + (15 * 4); // 15 possible 4-byte options
-    pub fn serialize(buf: [*]u8, window_id: Window, options: window.Options) u16 {
+    pub fn serialize(buf: [*]u8, window_id: Window, options: window.ChangeOptions) u16 {
         buf[0] = @backingInt(Opcode.change_window_attributes);
         buf[1] = 0; // unused
 
@@ -2989,9 +3007,9 @@ pub const change_window_attributes = struct {
         var request_len: u16 = non_option_len;
         var option_mask: window.OptionMask = .{};
 
-        inline for (@typeInfo(window.Options).@"struct".field_names) |field_name| {
-            if (!isDefaultValue(options, field_name)) {
-                writeIntNative(u32, buf + request_len, optionToU32(@field(options, field_name)));
+        inline for (@typeInfo(window.ChangeOptions).@"struct".field_names) |field_name| {
+            if (@field(options, field_name)) |value| {
+                writeIntNative(u32, buf + request_len, optionToU32(value));
                 @field(option_mask, field_name) = 1;
                 request_len += 4;
             }

@@ -886,6 +886,28 @@ test "getAuthFilename" {
     try testing.expectEqual(0, buf[home_file.len]);
 }
 
+test "ChangeWindowAttributes can set an attribute to its default" {
+    const window: x11.Window = .fromInt(0x1234);
+    var expected: [16]u8 = undefined;
+    expected[0] = @backingInt(x11.Opcode.change_window_attributes);
+    expected[1] = 0;
+    std.mem.writeInt(u16, expected[2..4], expected.len / 4, builtin.cpu.arch.endian());
+    std.mem.writeInt(u32, expected[4..8], @backingInt(window), builtin.cpu.arch.endian());
+    const mask: x11.window.OptionMask = .{ .event_mask = 1 };
+    std.mem.writeInt(u32, expected[8..12], @bitCast(mask), builtin.cpu.arch.endian());
+    std.mem.writeInt(u32, expected[12..16], 0, builtin.cpu.arch.endian());
+
+    var buffer: [expected.len]u8 = undefined;
+    var writer: std.Io.Writer = .fixed(&buffer);
+    var sink: x11.RequestSink = .{ .writer = &writer };
+    try sink.ChangeWindowAttributes(window, .{ .event_mask = .{} });
+    try testing.expectEqualSlices(u8, &expected, writer.buffered());
+
+    var serialized: [x11.change_window_attributes.max_len]u8 = undefined;
+    const len = x11.change_window_attributes.serialize(&serialized, window, .{ .event_mask = .{} });
+    try testing.expectEqualSlices(u8, &expected, serialized[0..len]);
+}
+
 const std = @import("std");
 const builtin = @import("builtin");
 const testing = std.testing;
