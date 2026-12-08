@@ -2,6 +2,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const x11 = @import("../x.zig");
+const test_fds = @import("../test/fds.zig");
 
 pub const name: x11.Slice(u16, [*]const u8) = .initComptime("DRI3");
 
@@ -138,38 +139,15 @@ pub const PixmapFromBuffersArgs = struct {
     modifier: u64,
 };
 
-pub const PixmapFromBuffersError = error{
-    WriteFailed,
-    WouldBlock,
-    BrokenPipe,
-    ConnectionResetByPeer,
-    SystemResources,
-    /// A security module (e.g. AppArmor or SELinux) doesn't let the fds be
-    /// passed to the server.
-    AccessDenied,
-    /// The process already has RLIMIT_NOFILE fds in flight over unix
-    /// sockets (ETOOMANYREFS).
-    ProcessFdQuotaExceeded,
-};
-
-/// Makes a pixmap of a dma-buf image, one fd per plane.
-///
-/// The fds are passed as SCM_RIGHTS ancillary data, so the connection must be
-/// a unix domain socket and `socket` must be the socket `sink.writer` writes
-/// to. This flushes `sink.writer` first so the request stays in order. The
-/// caller keeps ownership of the fds; the server holds its own references.
-/// Since version 1.2. Only implemented on Linux.
-///
-/// An invalid `socket` or fd, or a `socket` that isn't a connected unix
-/// socket, is a bug in the caller: it panics in safe builds and is
-/// unreachable in unsafe ones. An errno sendmsg isn't documented to return
-/// panics in every build mode.
+/// Makes a pixmap of a dma-buf image, one fd per plane. Passes the fds with
+/// x11.sendWithFds, whose requirements apply: `socket` must be the unix socket
+/// `sink.writer` writes to. Since version 1.2. Only implemented on Linux.
 pub fn pixmapFromBuffers(
     sink: *x11.RequestSink,
     socket: std.posix.fd_t,
     ext_opcode: u8,
     args: PixmapFromBuffersArgs,
-) PixmapFromBuffersError!void {
+) x11.SendWithFdsError!void {
     if (builtin.os.tag != .linux) {
         @compileError("dri3.pixmapFromBuffers is only implemented on Linux");
     }
@@ -207,81 +185,77 @@ pub fn pixmapFromBuffers(
     msg[53] = args.bpp;
     std.mem.writeInt(u64, msg[56..64], args.modifier, x11.native_endian);
 
-    try sink.writer.flush();
+    var fds: [4]std.posix.fd_t = undefined;
+    for (args.planes, fds[0..args.planes.len]) |plane, *fd| fd.* = plane.fd;
+    try x11.sendWithFds(sink, socket, &msg, fds[0..args.planes.len], "DRI3 PixmapFromBuffers");
+}
 
-    const Cmsg = extern struct {
-        header: std.os.linux.cmsghdr,
-        fds: [4]std.posix.fd_t,
-    };
-    // with only the planes' fds, which is all Linux needs of controllen
-    const cmsg_len = @offsetOf(Cmsg, "fds") + @sizeOf(std.posix.fd_t) * args.planes.len;
-    var cmsg: Cmsg = .{
-        .header = .{
-            .len = cmsg_len,
-            .level = std.os.linux.SOL.SOCKET,
-            .type = std.os.linux.SCM.RIGHTS,
-        },
-        .fds = undefined,
-    };
-    for (args.planes, cmsg.fds[0..args.planes.len]) |plane, *fd| fd.* = plane.fd;
-    const iov = [_]std.posix.iovec_const{.{ .base = &msg, .len = msg.len }};
-    const msghdr: std.os.linux.msghdr_const = .{
-        .name = null,
-        .namelen = 0,
-        .iov = &iov,
-        .iovlen = iov.len,
-        .control = &cmsg,
-        .controllen = cmsg_len,
-        .flags = 0,
-    };
-    const sent: usize = while (true) {
-        const rc = std.os.linux.sendmsg(socket, &msghdr, std.os.linux.MSG.NOSIGNAL);
-        switch (std.os.linux.errno(rc)) {
-            .SUCCESS => break rc,
-            .INTR => continue,
-            .AGAIN => return error.WouldBlock,
-            .PIPE, .NOTCONN => return error.BrokenPipe,
-            .CONNRESET => return error.ConnectionResetByPeer,
-            .NOBUFS, .NOMEM => return error.SystemResources,
-            .ACCES, .PERM => return error.AccessDenied,
-            .TOOMANYREFS => return error.ProcessFdQuotaExceeded,
-            // `socket` or an fd isn't valid, or `socket` isn't a connected unix socket
-            .BADF, .NOTSOCK, .INVAL, .OPNOTSUPP, .DESTADDRREQ, .ISCONN, .FAULT => |e| {
-                if (std.debug.runtime_safety) std.debug.panic(
-                    "DRI3 PixmapFromBuffers: sendmsg misuse, errno={d}",
-                    .{@backingInt(e)},
-                );
-                unreachable;
-            },
-            // the list above is wrong, the kernel is newer, or it has a bug
-            else => |e| std.debug.panic(
-                "DRI3 PixmapFromBuffers: sendmsg returned unexpected errno={d}",
-                .{@backingInt(e)},
-            ),
-        }
-    };
-    // the fds went with the first byte, any remainder is ordinary request data
-    if (sent < msg.len) try sink.writer.writeAll(msg[sent..]);
-    sink.sequence +%= 1;
+pub const PixmapFromBufferArgs = struct {
+    /// The dma-buf.
+    fd: std.posix.fd_t,
+    pixmap: x11.Pixmap,
+    /// The pixmap is for this drawable's screen.
+    drawable: x11.Drawable,
+    /// The buffer's size in bytes.
+    size: u32,
+    width: u16,
+    height: u16,
+    /// The bytes from one row to the next. The protocol gives it 16 bits, so a
+    /// buffer with longer rows can't be passed.
+    stride: u16,
+    depth: u8,
+    bpp: u8,
+};
+
+/// Makes a pixmap of a dma-buf with one plane at offset 0. The request has no
+/// modifier, so the server's driver decides how to read the buffer. Passes the
+/// fd with x11.sendWithFds, whose requirements apply: `socket` must be the unix
+/// socket `sink.writer` writes to. Since version 1.0. Only implemented on Linux.
+pub fn pixmapFromBuffer(
+    sink: *x11.RequestSink,
+    socket: std.posix.fd_t,
+    ext_opcode: u8,
+    args: PixmapFromBufferArgs,
+) x11.SendWithFdsError!void {
+    if (builtin.os.tag != .linux) {
+        @compileError("dri3.pixmapFromBuffer is only implemented on Linux");
+    }
+    const msg_len =
+        2 // extension and command opcodes
+        + 2 // request length
+        + 4 // pixmap
+        + 4 // drawable
+        + 4 // size
+        + 2 // width
+        + 2 // height
+        + 2 // stride
+        + 1 // depth
+        + 1 // bpp
+    ;
+    var msg: [msg_len]u8 = undefined;
+    msg[0] = ext_opcode;
+    msg[1] = @backingInt(Opcode.pixmap_from_buffer);
+    std.mem.writeInt(u16, msg[2..4], msg_len >> 2, x11.native_endian);
+    std.mem.writeInt(u32, msg[4..8], @backingInt(args.pixmap), x11.native_endian);
+    std.mem.writeInt(u32, msg[8..12], @backingInt(args.drawable), x11.native_endian);
+    std.mem.writeInt(u32, msg[12..16], args.size, x11.native_endian);
+    std.mem.writeInt(u16, msg[16..18], args.width, x11.native_endian);
+    std.mem.writeInt(u16, msg[18..20], args.height, x11.native_endian);
+    std.mem.writeInt(u16, msg[20..22], args.stride, x11.native_endian);
+    msg[22] = args.depth;
+    msg[23] = args.bpp;
+    try x11.sendWithFds(sink, socket, &msg, &.{args.fd}, "DRI3 PixmapFromBuffer");
 }
 
 test pixmapFromBuffers {
     if (builtin.os.tag != .linux) return error.SkipZigTest;
-    var sockets: [2]i32 = undefined;
-    try std.testing.expectEqual(.SUCCESS, std.os.linux.errno(std.os.linux.socketpair(
-        std.os.linux.AF.UNIX,
-        std.os.linux.SOCK.STREAM,
-        0,
-        &sockets,
-    )));
-    defer for (sockets) |socket| closeForTest(socket);
+    const sockets = try test_fds.socketpair(.{});
+    defer for (sockets) |socket| test_fds.closeFd(socket);
     var memfds: [2]i32 = undefined;
     var memfd_count: usize = 0;
-    defer for (memfds[0..memfd_count]) |memfd| closeForTest(memfd);
+    defer for (memfds[0..memfd_count]) |memfd| test_fds.closeFd(memfd);
     for (&memfds) |*memfd| {
-        const rc = std.os.linux.memfd_create("dri3 test", 0);
-        try std.testing.expectEqual(.SUCCESS, std.os.linux.errno(rc));
-        memfd.* = @intCast(rc);
+        memfd.* = try test_fds.memfd();
         memfd_count += 1;
     }
 
@@ -303,36 +277,17 @@ test pixmapFromBuffers {
     try std.testing.expectEqual(1, sink.sequence);
 
     var msg: [64]u8 = undefined;
-    const Cmsg = extern struct { header: std.os.linux.cmsghdr, fds: [4]i32 };
-    var cmsg: Cmsg = undefined;
-    var iov = [_]std.posix.iovec{.{ .base = &msg, .len = msg.len }};
-    var msghdr: std.os.linux.msghdr = .{
-        .name = null,
-        .namelen = 0,
-        .iov = &iov,
-        .iovlen = iov.len,
-        .control = &cmsg,
-        .controllen = @sizeOf(Cmsg),
-        .flags = 0,
-    };
-    const received = std.os.linux.recvmsg(sockets[1], &msghdr, 0);
-    try std.testing.expectEqual(.SUCCESS, std.os.linux.errno(received));
-    const fds_received = if (msghdr.controllen == 0)
-        0
-    else
-        (cmsg.header.len - @offsetOf(Cmsg, "fds")) / @sizeOf(i32);
-    defer for (cmsg.fds[0..@min(fds_received, cmsg.fds.len)]) |fd| closeForTest(fd);
-    try std.testing.expectEqual(msg.len, received);
-    try std.testing.expectEqual(0, msghdr.flags & std.os.linux.MSG.CTRUNC);
-    try std.testing.expectEqual(std.os.linux.SOL.SOCKET, cmsg.header.level);
-    try std.testing.expectEqual(std.os.linux.SCM.RIGHTS, cmsg.header.type);
-    try std.testing.expectEqual(2, fds_received);
-    for (memfds, cmsg.fds[0..2]) |sent, got| {
-        try std.testing.expectEqual(try inodeForTest(sent), try inodeForTest(got));
+    var received: test_fds.Received = .{};
+    defer received.close();
+    try received.recv(sockets[1], &msg);
+    try std.testing.expectEqual(msg.len, received.size);
+    try std.testing.expectEqual(2, received.fd_count);
+    for (memfds, received.fds[0..2]) |sent, got| {
+        try std.testing.expectEqual(try test_fds.inode(sent), try test_fds.inode(got));
     }
 
     try std.testing.expectEqual(140, msg[0]);
-    try std.testing.expectEqual(@backingInt(Opcode.pixmap_from_buffers), msg[1]);
+    try std.testing.expectEqual(7, msg[1]);
     try std.testing.expectEqual(16, std.mem.readInt(u16, msg[2..4], x11.native_endian));
     try std.testing.expectEqual(0x200001, std.mem.readInt(u32, msg[4..8], x11.native_endian));
     try std.testing.expectEqual(0x400002, std.mem.readInt(u32, msg[8..12], x11.native_endian));
@@ -355,19 +310,45 @@ test pixmapFromBuffers {
     );
 }
 
-fn closeForTest(fd: i32) void {
-    std.testing.expectEqual(.SUCCESS, std.os.linux.errno(std.os.linux.close(fd))) catch
-        @panic("close failed");
-}
+test pixmapFromBuffer {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    const sockets = try test_fds.socketpair(.{});
+    defer for (sockets) |socket| test_fds.closeFd(socket);
+    const memfd = try test_fds.memfd();
+    defer test_fds.closeFd(memfd);
 
-fn inodeForTest(fd: i32) !u64 {
-    var statx: std.os.linux.Statx = undefined;
-    try std.testing.expectEqual(.SUCCESS, std.os.linux.errno(std.os.linux.statx(
-        fd,
-        "",
-        std.os.linux.AT.EMPTY_PATH,
-        .{ .INO = true },
-        &statx,
-    )));
-    return statx.ino;
+    var writer: std.Io.Writer = .fixed(&.{});
+    var sink: x11.RequestSink = .{ .writer = &writer };
+    try pixmapFromBuffer(&sink, sockets[0], 140, .{
+        .fd = memfd,
+        .pixmap = @fromBackingInt(0x200001),
+        .drawable = @fromBackingInt(0x400002),
+        .size = 1232896,
+        .width = 640,
+        .height = 480,
+        .stride = 2560,
+        .depth = 24,
+        .bpp = 32,
+    });
+    try std.testing.expectEqual(1, sink.sequence);
+
+    var msg: [24]u8 = undefined;
+    var received: test_fds.Received = .{};
+    defer received.close();
+    try received.recv(sockets[1], &msg);
+    try std.testing.expectEqual(msg.len, received.size);
+    try std.testing.expectEqual(1, received.fd_count);
+    try std.testing.expectEqual(try test_fds.inode(memfd), try test_fds.inode(received.fds[0]));
+
+    try std.testing.expectEqual(140, msg[0]);
+    try std.testing.expectEqual(2, msg[1]);
+    try std.testing.expectEqual(6, std.mem.readInt(u16, msg[2..4], x11.native_endian));
+    try std.testing.expectEqual(0x200001, std.mem.readInt(u32, msg[4..8], x11.native_endian));
+    try std.testing.expectEqual(0x400002, std.mem.readInt(u32, msg[8..12], x11.native_endian));
+    try std.testing.expectEqual(1232896, std.mem.readInt(u32, msg[12..16], x11.native_endian));
+    try std.testing.expectEqual(640, std.mem.readInt(u16, msg[16..18], x11.native_endian));
+    try std.testing.expectEqual(480, std.mem.readInt(u16, msg[18..20], x11.native_endian));
+    try std.testing.expectEqual(2560, std.mem.readInt(u16, msg[20..22], x11.native_endian));
+    try std.testing.expectEqual(24, msg[22]);
+    try std.testing.expectEqual(32, msg[23]);
 }

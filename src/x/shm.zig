@@ -7,6 +7,7 @@
 const builtin = @import("builtin");
 const std = @import("std");
 const x11 = @import("../x.zig");
+const test_fds = @import("../test/fds.zig");
 
 pub const name: x11.Slice(u16, [*]const u8) = .initComptime("MIT-SHM");
 
@@ -115,32 +116,9 @@ pub const request = struct {
         sink.sequence +%= 1;
     }
 
-    pub const AttachFdError = error{
-        WriteFailed,
-        WouldBlock,
-        BrokenPipe,
-        ConnectionResetByPeer,
-        SystemResources,
-        /// A security module (e.g. AppArmor or SELinux) doesn't let the fd be
-        /// passed to the server.
-        AccessDenied,
-        /// The process already has RLIMIT_NOFILE fds in flight over unix
-        /// sockets (ETOOMANYREFS).
-        ProcessFdQuotaExceeded,
-    };
-
-    /// Attaches the memory referred to by `fd` (e.g. a memfd) as `seg`.
-    ///
-    /// The fd is passed as SCM_RIGHTS ancillary data, so the connection must be
-    /// a unix domain socket and `socket` must be the socket `sink.writer` writes to.
-    /// This flushes `sink.writer` first so the request stays in order. The caller
-    /// keeps ownership of `fd`, the server holds its own reference so it can be
-    /// closed after this returns. Only implemented on Linux.
-    ///
-    /// An invalid `socket` or `fd`, or a `socket` that isn't a connected unix
-    /// socket, is a bug in the caller: it panics in safe builds and is
-    /// unreachable in unsafe ones. An errno sendmsg isn't documented to return
-    /// panics in every build mode.
+    /// Attaches the memory referred to by `fd` (e.g. a memfd) as `seg`. Passes
+    /// `fd` with x11.sendWithFds, whose requirements apply: `socket` must be
+    /// the unix socket `sink.writer` writes to. Only implemented on Linux.
     pub fn AttachFd(
         sink: *x11.RequestSink,
         socket: std.posix.fd_t,
@@ -148,9 +126,8 @@ pub const request = struct {
         seg: Seg,
         fd: std.posix.fd_t,
         read_only: bool,
-    ) AttachFdError!void {
+    ) x11.SendWithFdsError!void {
         if (builtin.os.tag != .linux) @compileError("shm.AttachFd is only implemented on Linux");
-        const linux = std.os.linux;
         const msg_len =
             2 // extension and command opcodes
             + 2 // request length
@@ -165,57 +142,7 @@ pub const request = struct {
         std.mem.writeInt(u32, msg[4..8], @backingInt(seg), x11.native_endian);
         msg[8] = @intFromBool(read_only);
         @memset(msg[9..12], 0);
-
-        try sink.writer.flush();
-
-        const Cmsg = extern struct {
-            header: linux.cmsghdr,
-            fd: std.posix.fd_t,
-        };
-        var cmsg: Cmsg = .{
-            .header = .{
-                .len = @offsetOf(Cmsg, "fd") + @sizeOf(std.posix.fd_t),
-                .level = linux.SOL.SOCKET,
-                .type = linux.SCM.RIGHTS,
-            },
-            .fd = fd,
-        };
-        const iov = [_]std.posix.iovec_const{.{ .base = &msg, .len = msg.len }};
-        const msghdr: linux.msghdr_const = .{
-            .name = null,
-            .namelen = 0,
-            .iov = &iov,
-            .iovlen = iov.len,
-            .control = &cmsg,
-            .controllen = @sizeOf(Cmsg),
-            .flags = 0,
-        };
-        const sent: usize = while (true) {
-            const rc = linux.sendmsg(socket, &msghdr, linux.MSG.NOSIGNAL);
-            switch (linux.errno(rc)) {
-                .SUCCESS => break rc,
-                .INTR => continue,
-                .AGAIN => return error.WouldBlock,
-                .PIPE, .NOTCONN => return error.BrokenPipe,
-                .CONNRESET => return error.ConnectionResetByPeer,
-                .NOBUFS, .NOMEM => return error.SystemResources,
-                .ACCES, .PERM => return error.AccessDenied,
-                .TOOMANYREFS => return error.ProcessFdQuotaExceeded,
-                // `socket` or `fd` isn't valid, or `socket` isn't a connected unix socket
-                .BADF, .NOTSOCK, .INVAL, .OPNOTSUPP, .DESTADDRREQ, .ISCONN, .FAULT => |e| {
-                    if (std.debug.runtime_safety) std.debug.panic(
-                        "MIT-SHM AttachFd: sendmsg misuse, errno={d}",
-                        .{@backingInt(e)},
-                    );
-                    unreachable;
-                },
-                // the list above is wrong, the kernel is newer, or it has a bug
-                else => |e| std.debug.panic("MIT-SHM AttachFd: sendmsg returned unexpected errno={d}", .{@backingInt(e)}),
-            }
-        };
-        // the fd went with the first byte, any remainder is ordinary request data
-        if (sent < msg.len) try sink.writer.writeAll(msg[sent..]);
-        sink.sequence +%= 1;
+        try x11.sendWithFds(sink, socket, &msg, &.{fd}, "MIT-SHM AttachFd");
     }
 
     pub const PutImageArgs = struct {
@@ -289,3 +216,36 @@ pub const request = struct {
         sink.sequence +%= 1;
     }
 };
+
+test "request.AttachFd" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    const sockets = try test_fds.socketpair(.{});
+    defer for (sockets) |socket| test_fds.closeFd(socket);
+    const memfd = try test_fds.memfd();
+    defer test_fds.closeFd(memfd);
+
+    for ([_]bool{ false, true }) |read_only| {
+        var writer: std.Io.Writer = .fixed(&.{});
+        var sink: x11.RequestSink = .{ .writer = &writer };
+        try request.AttachFd(&sink, sockets[0], 130, @fromBackingInt(0x200003), memfd, read_only);
+        try std.testing.expectEqual(1, sink.sequence);
+
+        var msg: [12]u8 = undefined;
+        var received: test_fds.Received = .{};
+        defer received.close();
+        try received.recv(sockets[1], &msg);
+        try std.testing.expectEqual(msg.len, received.size);
+        try std.testing.expectEqual(1, received.fd_count);
+        try std.testing.expectEqual(
+            try test_fds.inode(memfd),
+            try test_fds.inode(received.fds[0]),
+        );
+
+        try std.testing.expectEqual(130, msg[0]);
+        try std.testing.expectEqual(6, msg[1]);
+        try std.testing.expectEqual(3, std.mem.readInt(u16, msg[2..4], x11.native_endian));
+        try std.testing.expectEqual(0x200003, std.mem.readInt(u32, msg[4..8], x11.native_endian));
+        try std.testing.expectEqual(@intFromBool(read_only), msg[8]);
+        try std.testing.expectEqualSlices(u8, &.{ 0, 0, 0 }, msg[9..12]);
+    }
+}

@@ -64,6 +64,7 @@ pub const keymap = @import("keymap.zig");
 pub const log = std.log.scoped(.x11);
 
 const x_test = @import("test/x_test.zig");
+const test_fds = @import("test/fds.zig");
 
 test {
     // Perhaps we can use `testing.refAllDecls(@This());` instead but that requires
@@ -71,6 +72,7 @@ test {
     _ = x_test;
     _ = IdRange;
     _ = dri3;
+    _ = shm;
 }
 
 pub const TcpBasePort = 6000;
@@ -1443,6 +1445,254 @@ pub fn onWriteError(write_failed: error{WriteFailed}, err: std.Io.net.Stream.Wri
         },
         else => |e| return e,
     }
+}
+
+/// The errors of sending a request that passes fds.
+pub const SendWithFdsError = error{
+    WriteFailed,
+    WouldBlock,
+    BrokenPipe,
+    ConnectionResetByPeer,
+    SystemResources,
+    /// A security module (e.g. AppArmor or SELinux) doesn't let the process
+    /// send on the socket.
+    AccessDenied,
+    /// The user already has more fds in flight over unix sockets than the
+    /// process's RLIMIT_NOFILE (ETOOMANYREFS).
+    ProcessFdQuotaExceeded,
+};
+
+/// Sends the request in `msg`, which isn't empty, with `fds`, 1 to 4 of them,
+/// as SCM_RIGHTS ancillary data, and counts it in `sink.sequence`. Flushes
+/// `sink.writer` first, so the request stays in order. `socket` must be the
+/// connected unix socket `sink.writer` writes to directly: a writer whose
+/// flush moves its bytes into another buffered writer lets the request reach
+/// the server before them. The caller keeps ownership of the fds; the server
+/// holds its own references. `request` names the request in
+/// panic messages. Only implemented on Linux.
+///
+/// On an error, the request isn't counted, and none of `msg` was sent, except
+/// in one case: WriteFailed after sendmsg sent part of `msg`. The requests
+/// buffered before it may have been sent.
+///
+/// An invalid `socket` or fd, a unix `socket` that isn't connected, or a
+/// `sink.writer` whose flush doesn't empty its buffer is a bug in the caller:
+/// it panics in safe builds and is unreachable in unsafe ones. A `socket` of
+/// another family, such as TCP, sends `msg` without the fds, and the kernel
+/// reports no error. An errno sendmsg isn't documented to return panics in
+/// every build mode.
+pub fn sendWithFds(
+    sink: *RequestSink,
+    socket: std.posix.fd_t,
+    msg: []const u8,
+    fds: []const std.posix.fd_t,
+    request: []const u8,
+) SendWithFdsError!void {
+    if (builtin.os.tag != .linux) @compileError("sendWithFds is only implemented on Linux");
+    std.debug.assert(fds.len >= 1 and fds.len <= 4);
+    // the kernel sends no fds with no bytes, and reports no error
+    std.debug.assert(msg.len != 0);
+    try sink.writer.flush();
+    // a fixed or allocating writer's flush keeps its bytes, which would then
+    // reach the server after this request
+    std.debug.assert(sink.writer.end == 0);
+
+    const Cmsg = extern struct {
+        header: std.os.linux.cmsghdr,
+        fds: [4]std.posix.fd_t,
+    };
+    const cmsg_len = @offsetOf(Cmsg, "fds") + @sizeOf(std.posix.fd_t) * fds.len;
+    var cmsg: Cmsg = .{
+        .header = .{
+            .len = cmsg_len,
+            .level = std.os.linux.SOL.SOCKET,
+            .type = std.os.linux.SCM.RIGHTS,
+        },
+        .fds = undefined,
+    };
+    @memcpy(cmsg.fds[0..fds.len], fds);
+    const iov = [_]std.posix.iovec_const{.{ .base = msg.ptr, .len = msg.len }};
+    const msghdr: std.os.linux.msghdr_const = .{
+        .name = null,
+        .namelen = 0,
+        .iov = &iov,
+        .iovlen = iov.len,
+        .control = &cmsg,
+        // the length without CMSG_SPACE's padding, which Linux doesn't need
+        // for the last cmsg, so no unused fd slot reaches the kernel
+        .controllen = cmsg_len,
+        .flags = 0,
+    };
+    const sent: usize = while (true) {
+        const rc = std.os.linux.sendmsg(socket, &msghdr, std.os.linux.MSG.NOSIGNAL);
+        switch (std.os.linux.errno(rc)) {
+            .SUCCESS => break rc,
+            .INTR => continue,
+            .AGAIN => return error.WouldBlock,
+            .PIPE => return error.BrokenPipe,
+            .CONNRESET => return error.ConnectionResetByPeer,
+            .NOBUFS, .NOMEM => return error.SystemResources,
+            .ACCES, .PERM => return error.AccessDenied,
+            .TOOMANYREFS => return error.ProcessFdQuotaExceeded,
+            // `socket` or an fd isn't valid, or `socket` isn't a connected unix
+            // socket: a stream socket whose peer closed gives EPIPE, not ENOTCONN
+            .BADF,
+            .NOTSOCK,
+            .NOTCONN,
+            .INVAL,
+            .OPNOTSUPP,
+            .DESTADDRREQ,
+            .ISCONN,
+            .FAULT,
+            => |e| {
+                if (std.debug.runtime_safety) std.debug.panic(
+                    "{s}: sendmsg misuse, errno={d}",
+                    .{ request, @backingInt(e) },
+                );
+                unreachable;
+            },
+            // the list above is wrong, the kernel is newer, or it has a bug
+            else => |e| std.debug.panic(
+                "{s}: sendmsg returned unexpected errno={d}",
+                .{ request, @backingInt(e) },
+            ),
+        }
+    };
+    // the fds went with the first byte, any remainder is ordinary request data
+    if (sent < msg.len) try sink.writer.writeAll(msg[sent..]);
+    sink.sequence +%= 1;
+}
+
+test "sendWithFds sends what the writer buffered first" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    const sockets = try test_fds.socketpair(.{});
+    defer for (sockets) |socket| test_fds.closeFd(socket);
+    const memfd = try test_fds.memfd();
+    defer test_fds.closeFd(memfd);
+
+    var buffer: [64]u8 = undefined;
+    var socket_writer: test_fds.SocketWriter = .{
+        .socket = sockets[0],
+        .interface = .{ .buffer = &buffer, .vtable = &.{ .drain = test_fds.SocketWriter.drain } },
+    };
+    var sink: RequestSink = .{ .writer = &socket_writer.interface };
+    try socket_writer.interface.writeAll("buffered");
+    try sendWithFds(&sink, sockets[0], "with an fd", &.{memfd}, "test");
+    try testing.expectEqual(1, sink.sequence);
+    try testing.expectEqual(0, socket_writer.interface.end);
+
+    var buffered: [8]u8 = undefined;
+    var received_buffered: test_fds.Received = .{};
+    defer received_buffered.close();
+    try received_buffered.recv(sockets[1], &buffered);
+    try testing.expectEqual(8, received_buffered.size);
+    try testing.expectEqual(0, received_buffered.fd_count);
+    try testing.expectEqualStrings("buffered", &buffered);
+
+    var msg: [10]u8 = undefined;
+    var received: test_fds.Received = .{};
+    defer received.close();
+    try received.recv(sockets[1], &msg);
+    try testing.expectEqual(10, received.size);
+    try testing.expectEqual(1, received.fd_count);
+    try testing.expectEqualStrings("with an fd", &msg);
+    try testing.expectEqual(try test_fds.inode(memfd), try test_fds.inode(received.fds[0]));
+}
+
+test "sendWithFds to a closed connection" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    const sockets = try test_fds.socketpair(.{});
+    defer test_fds.closeFd(sockets[0]);
+    test_fds.closeFd(sockets[1]);
+    const memfd = try test_fds.memfd();
+    defer test_fds.closeFd(memfd);
+
+    // the test runner ignores SIGPIPE, which would hide a missing MSG_NOSIGNAL
+    var default: std.os.linux.Sigaction = .{
+        .handler = .{ .handler = std.os.linux.SIG.DFL },
+        .mask = std.os.linux.sigemptyset(),
+        .flags = 0,
+    };
+    var previous: std.os.linux.Sigaction = undefined;
+    try testing.expectEqual(.SUCCESS, std.os.linux.errno(
+        std.os.linux.sigaction(.PIPE, &default, &previous),
+    ));
+    defer testing.expectEqual(.SUCCESS, std.os.linux.errno(
+        std.os.linux.sigaction(.PIPE, &previous, null),
+    )) catch @panic("restoring SIGPIPE's action failed");
+
+    var writer: std.Io.Writer = .fixed(&.{});
+    var sink: RequestSink = .{ .writer = &writer };
+    try testing.expectError(
+        error.BrokenPipe,
+        sendWithFds(&sink, sockets[0], "with an fd", &.{memfd}, "test"),
+    );
+    try testing.expectEqual(0, sink.sequence);
+}
+
+test "sendWithFds writes what sendmsg didn't send through the writer" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    const sockets = try test_fds.socketpair(.{ .nonblock = true });
+    defer for (sockets) |socket| test_fds.closeFd(socket);
+    // so sendmsg sends only part of msg
+    try test_fds.setSendBufferSize(sockets[0], 4096);
+    const memfd = try test_fds.memfd();
+    defer test_fds.closeFd(memfd);
+
+    var msg: [64 * 1024]u8 = undefined;
+    for (&msg, 0..) |*byte, index| byte.* = @truncate(index *% 31);
+    var remainder: [msg.len]u8 = undefined;
+    var writer: std.Io.Writer = .fixed(&remainder);
+    var sink: RequestSink = .{ .writer = &writer };
+    try sendWithFds(&sink, sockets[0], &msg, &.{ memfd, memfd, memfd, memfd }, "test");
+    try testing.expectEqual(1, sink.sequence);
+    try testing.expect(writer.end != 0 and writer.end < msg.len);
+    const sent = msg.len - writer.end;
+    try testing.expectEqualSlices(u8, msg[sent..], writer.buffered());
+
+    var first: [1]u8 = undefined;
+    var received: test_fds.Received = .{};
+    defer received.close();
+    try received.recv(sockets[1], &first);
+    try testing.expectEqual(1, received.size);
+    try testing.expectEqual(4, received.fd_count);
+    for (received.fds) |fd| {
+        try testing.expectEqual(try test_fds.inode(memfd), try test_fds.inode(fd));
+    }
+    var rest: [msg.len]u8 = undefined;
+    const rest_size = try test_fds.readAvailable(sockets[1], &rest);
+    try testing.expectEqual(sent, 1 + rest_size);
+    try testing.expectEqual(msg[0], first[0]);
+    try testing.expectEqualSlices(u8, msg[1..sent], rest[0..rest_size]);
+}
+
+test "sendWithFds to a full socket" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    const sockets = try test_fds.socketpair(.{ .nonblock = true });
+    defer for (sockets) |socket| test_fds.closeFd(socket);
+    try test_fds.setSendBufferSize(sockets[0], 4096);
+    const memfd = try test_fds.memfd();
+    defer test_fds.closeFd(memfd);
+
+    const filler: [4096]u8 = @splat(0xaa);
+    var filled: usize = 0;
+    while (true) {
+        const rc = std.os.linux.write(sockets[0], &filler, filler.len);
+        switch (std.os.linux.errno(rc)) {
+            .SUCCESS => filled += rc,
+            .AGAIN => break,
+            else => |e| return testing.expectEqual(.SUCCESS, e),
+        }
+    }
+    var writer: std.Io.Writer = .fixed(&.{});
+    var sink: RequestSink = .{ .writer = &writer };
+    try testing.expectError(
+        error.WouldBlock,
+        sendWithFds(&sink, sockets[0], "with an fd", &.{memfd}, "test"),
+    );
+    try testing.expectEqual(0, sink.sequence);
+    var drained: [64 * 1024]u8 = undefined;
+    try testing.expectEqual(filled, try test_fds.readAvailable(sockets[1], &drained));
 }
 
 pub const RequestSink = struct {
