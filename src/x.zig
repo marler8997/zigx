@@ -2589,6 +2589,28 @@ pub const RequestSink = struct {
         sink.sequence +%= 1;
     }
 
+    /// event is the 32 bytes of one of servermsg's events, such as a
+    /// ClientMessage.
+    pub fn SendEvent(sink: *RequestSink, named: struct {
+        propagate: bool,
+        destination: Window,
+        event_mask: EventMask,
+        event: *const [32]u8,
+    }) error{WriteFailed}!void {
+        const msg_len = 44;
+        var offset: usize = 0;
+        try writeAll(sink.writer, &offset, &[_]u8{
+            @backingInt(Opcode.send_event),
+            @intFromBool(named.propagate),
+        });
+        try writeInt(sink.writer, &offset, u16, msg_len >> 2);
+        try writeInt(sink.writer, &offset, u32, @backingInt(named.destination));
+        try writeInt(sink.writer, &offset, u32, @bitCast(named.event_mask));
+        try writeAll(sink.writer, &offset, named.event);
+        std.debug.assert(offset == msg_len);
+        sink.sequence +%= 1;
+    }
+
     pub fn GetInputFocus(sink: *RequestSink) error{WriteFailed}!void {
         const msg_len = 4;
         var offset: usize = 0;
@@ -2962,6 +2984,7 @@ pub const Opcode = enum(u8) {
     intern_atom = 16,
     change_property = 18,
     get_property = 20,
+    send_event = 25,
     grab_pointer = 26,
     ungrab_pointer = 27,
     warp_pointer = 41,
@@ -4009,6 +4032,27 @@ test serverMsgSize {
         std.mem.writeInt(u32, msg[4..8], std.math.maxInt(u32), native_endian);
         try std.testing.expectEqual(32 + 4 * @as(u35, std.math.maxInt(u32)), serverMsgSize(&msg));
     }
+}
+
+test "RequestSink.SendEvent" {
+    var buffer: [64]u8 = undefined;
+    var writer: std.Io.Writer = .fixed(&buffer);
+    var sink: RequestSink = .{ .writer = &writer };
+    const event: [32]u8 = @splat(0xab);
+    try sink.SendEvent(.{
+        .propagate = true,
+        .destination = @fromBackingInt(0x123),
+        .event_mask = .{ .StructureNotify = 1 },
+        .event = &event,
+    });
+    const msg = writer.buffered();
+    try testing.expectEqual(44, msg.len);
+    try testing.expectEqualSlices(u8, &.{ 25, 1 }, msg[0..2]);
+    try testing.expectEqual(11, std.mem.readInt(u16, msg[2..4], native_endian));
+    try testing.expectEqual(0x123, std.mem.readInt(u32, msg[4..8], native_endian));
+    try testing.expectEqual(1 << 17, std.mem.readInt(u32, msg[8..12], native_endian));
+    try testing.expectEqualSlices(u8, &event, msg[12..]);
+    try testing.expectEqual(1, sink.sequence);
 }
 
 test "ServerMsgKind fromByte" {
