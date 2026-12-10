@@ -126,7 +126,18 @@ pub fn authenticate(
             x11.log.err("get auth filename ({s}) failed with {s}", .{ auth_env.context(), @errorName(err) });
         },
         .open_auth_file_error => |e| {
-            x11.log.err("open auth file '{s}' ({s}) failed with {s}", .{ e.filename, auth_env.context(), @errorName(e.err) });
+            // it's important to not log errors if it's not an error as logging an error causes zig tests to fail.
+            // This treats a missing auth file as an info log (not an error log) if no XAUTHORITY was set.
+            const kind: enum { info, err } = switch (e.err) {
+                error.FileNotFound => if (builtin.os.tag != .windows and auth_env.data == .HOME) .info else .err,
+                else => .err,
+            };
+            switch (kind) {
+                inline else => |ct| @field(x11.log, @tagName(ct))(
+                    "open auth file '{s}' ({s}) failed with {s}",
+                    .{ e.filename, auth_env.context(), @errorName(e.err) },
+                ),
+            }
         },
         .auth_file_opened => |f| {
             x11.log.info("opened auth file '{s}' ({s})", .{ f.filename, auth_env.context() });
