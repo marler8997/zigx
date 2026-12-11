@@ -1823,6 +1823,32 @@ pub const RequestSink = struct {
         }
         return .{ .len = len, .option_mask = option_mask };
     }
+    pub fn GetWindowAttributes(sink: *RequestSink, window_id: Window) error{WriteFailed}!void {
+        const msg_len = 8;
+        var offset: usize = 0;
+        try writeAll(sink.writer, &offset, &[_]u8{
+            @backingInt(Opcode.get_window_attributes),
+            0, // unused
+        });
+        try writeInt(sink.writer, &offset, u16, msg_len >> 2);
+        try writeInt(sink.writer, &offset, u32, @backingInt(window_id));
+        std.debug.assert(offset == msg_len);
+        sink.sequence +%= 1;
+    }
+
+    pub fn GetGeometry(sink: *RequestSink, drawable: Drawable) error{WriteFailed}!void {
+        const msg_len = 8;
+        var offset: usize = 0;
+        try writeAll(sink.writer, &offset, &[_]u8{
+            @backingInt(Opcode.get_geometry),
+            0, // unused
+        });
+        try writeInt(sink.writer, &offset, u16, msg_len >> 2);
+        try writeInt(sink.writer, &offset, u32, @backingInt(drawable));
+        std.debug.assert(offset == msg_len);
+        sink.sequence +%= 1;
+    }
+
     pub fn QueryTree(sink: *RequestSink, window_id: Window) error{WriteFailed}!void {
         const msg_len = 8;
         var offset: usize = 0;
@@ -2976,10 +3002,12 @@ pub const Timestamp = enum(u32) {
 pub const Opcode = enum(u8) {
     create_window = 1,
     change_window_attributes = 2,
+    get_window_attributes = 3,
     destroy_window = 4,
     map_window = 8,
     unmap_window = 10,
     configure_window = 12,
+    get_geometry = 14,
     query_tree = 15,
     intern_atom = 16,
     change_property = 18,
@@ -4053,6 +4081,24 @@ test "RequestSink.SendEvent" {
     try testing.expectEqual(1 << 17, std.mem.readInt(u32, msg[8..12], native_endian));
     try testing.expectEqualSlices(u8, &event, msg[12..]);
     try testing.expectEqual(1, sink.sequence);
+}
+
+test "RequestSink.GetWindowAttributes and GetGeometry" {
+    var buffer: [16]u8 = undefined;
+    var writer: std.Io.Writer = .fixed(&buffer);
+    var sink: RequestSink = .{ .writer = &writer };
+    const id: Window = @fromBackingInt(0x123);
+    try sink.GetWindowAttributes(id);
+    try sink.GetGeometry(id.drawable());
+    const msg = writer.buffered();
+    try testing.expectEqual(16, msg.len);
+    try testing.expectEqualSlices(u8, &.{ 3, 0 }, msg[0..2]);
+    try testing.expectEqual(2, std.mem.readInt(u16, msg[2..4], native_endian));
+    try testing.expectEqual(0x123, std.mem.readInt(u32, msg[4..8], native_endian));
+    try testing.expectEqualSlices(u8, &.{ 14, 0 }, msg[8..10]);
+    try testing.expectEqual(2, std.mem.readInt(u16, msg[10..12], native_endian));
+    try testing.expectEqual(0x123, std.mem.readInt(u32, msg[12..16], native_endian));
+    try testing.expectEqual(2, sink.sequence);
 }
 
 test "ServerMsgKind fromByte" {
@@ -5978,6 +6024,47 @@ pub const GrabResult = enum(u8) {
 };
 
 pub const stage3 = struct {
+    // GetWindowAttributes 3, whose flexible byte is the backing-store
+    comptime {
+        std.debug.assert(@sizeOf(GetWindowAttributes) == 36);
+    }
+    pub const GetWindowAttributes = extern struct {
+        visual: Visual,
+        class: NonExhaustive(enum(u16) {
+            input_output = 1,
+            input_only = 2,
+        }),
+        bit_gravity: u8,
+        win_gravity: u8,
+        backing_planes: u32,
+        backing_pixel: u32,
+        save_under: u8,
+        map_is_installed: u8,
+        map_state: NonExhaustive(enum(u8) {
+            unmapped = 0,
+            unviewable = 1,
+            viewable = 2,
+        }),
+        override_redirect: u8,
+        colormap: Colormap,
+        all_event_masks: EventMask,
+        your_event_mask: EventMask,
+        do_not_propagate_mask: u16,
+        unused: [2]u8,
+    };
+    // GetGeometry 14, whose flexible byte is the depth
+    comptime {
+        std.debug.assert(@sizeOf(GetGeometry) == 24);
+    }
+    pub const GetGeometry = extern struct {
+        root: Window,
+        x: i16,
+        y: i16,
+        width: u16,
+        height: u16,
+        border_width: u16,
+        unused: [10]u8,
+    };
     // QueryTree 15
     comptime {
         std.debug.assert(@sizeOf(QueryTree) == 24);
@@ -6214,6 +6301,8 @@ pub const Read3Header = enum {
 };
 
 const Read3Full = enum {
+    GetWindowAttributes,
+    GetGeometry,
     GrabPointer,
     InternAtom,
     QueryTextExtents,

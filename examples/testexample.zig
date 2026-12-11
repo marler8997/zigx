@@ -258,6 +258,44 @@ fn run(
         );
     }
 
+    try sink.GetWindowAttributes(ids.window());
+    try sink.writer.flush();
+    {
+        const attributes, _ = try source.readReplyFull(
+            try readReply(source, sink.sequence),
+            .GetWindowAttributes,
+        );
+        std.log.info("window attributes: {}", .{attributes});
+        if (attributes.map_state != .unmapped) std.debug.panic(
+            "our unmapped window has map state {}",
+            .{attributes.map_state},
+        );
+        if (attributes.class != .input_output) std.debug.panic(
+            "our window has class {}",
+            .{attributes.class},
+        );
+        const expected_mask: x11.EventMask = .{ .KeymapState = 1, .Exposure = 1, .StructureNotify = 1 };
+        if (attributes.your_event_mask != expected_mask) std.debug.panic(
+            "our window has event mask {}, expected {}",
+            .{ attributes.your_event_mask, expected_mask },
+        );
+    }
+
+    try sink.GetGeometry(ids.window().drawable());
+    try sink.writer.flush();
+    {
+        const geometry, const window_depth = try source.readReplyFull(
+            try readReply(source, sink.sequence),
+            .GetGeometry,
+        );
+        std.log.info("window geometry: {} depth {}", .{ geometry, window_depth });
+        if (geometry.root != screen.root or geometry.width != window_width or
+            geometry.height != window_height or window_depth != screen.root_depth)
+        {
+            std.debug.panic("our window's geometry is {} with depth {}", .{ geometry, window_depth });
+        }
+    }
+
     // test creating/freeing GCs
     for (0..3) |_| {
         try sink.CreateGc(
