@@ -102,6 +102,8 @@ fn run(
     keyrange: x11.KeycodeRange,
 ) error{ WriteFailed, ReadFailed, EndOfStream, Protocol, UnexpectedMessage }!void {
     const keymap: x11.keymap.Full = try .initSynchronous(sink, source, keyrange);
+    const modifier_map: x11.keymap.ModifierMap = try .initSynchronous(sink, source);
+    const modifiers: x11.keymap.Modifiers = .init(&keymap, &modifier_map);
 
     const present_ext = try x11.draft.synchronousQueryExtension(
         source,
@@ -172,8 +174,7 @@ fn run(
         switch (msg_kind) {
             .KeyPress => {
                 const event = try source.read2(.KeyPress);
-                if (keymap.getKeysym(event.keycode, event.state.mod())) |keysym| {
-                    // std.log.info("key_press: mod={} sym={} {}", .{ event.state.mod(), keysym, event.keycode });
+                if (keymap.getKeysym(event.keycode, event.state, modifiers)) |keysym| {
                     key_log.buffer[key_log_next] = .{
                         .keycode = event.keycode,
                         .mask = event.state,
@@ -264,7 +265,7 @@ fn render(
     const line_height = font_dims.height;
 
     {
-        const text = x11.SliceWithMaxLen(u8, [*]const u8, 254).initComptime("Idx: Cod Mod    -> Sym");
+        const text = x11.SliceWithMaxLen(u8, [*]const u8, 254).initComptime("Idx: Cod Mods -> Sym");
         try renderString(
             sink,
             drawable,
@@ -286,16 +287,10 @@ fn render(
             break :blk key_log_previous_index - 1;
         };
         key_log_previous_index = key_log_index;
-        const mod_string: []const u8 = switch (key_log[key_log_index].mask.mod()) {
-            .lower => "lower0",
-            .upper => "upper0",
-            .lower_mod => "lower1",
-            .upper_mod => "upper1",
-        };
-        const text = std.fmt.bufPrint(&text_buf, "{: >3}: {: >3} {s} -> {f}", .{
+        const text = std.fmt.bufPrint(&text_buf, "{: >3}: {: >3} 0x{x:0>2} -> {f}", .{
             row,
             key_log[key_log_index].keycode,
-            mod_string,
+            @as(u8, @truncate(@as(u16, @bitCast(key_log[key_log_index].mask)))),
             x11.fmtEnum(key_log[key_log_index].keysym),
         }) catch unreachable;
         const text_x11 = x11.SliceWithMaxLen(u8, [*]const u8, text_buf.len){
