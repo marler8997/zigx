@@ -21,6 +21,10 @@ pub const Opcode = enum(u8) {
     free_syncobj = 11, // version 1.4
 };
 
+/// A DRM timeline syncobj ImportSyncobj imported, an id from the client's
+/// range.
+pub const Syncobj = enum(u32) { _ };
+
 /// The version with GetSupportedModifiers and PixmapFromBuffers.
 pub const modifiers_version: Version = .{ .major = 1, .minor = 2 };
 
@@ -245,6 +249,104 @@ pub fn pixmapFromBuffer(
     msg[22] = args.depth;
     msg[23] = args.bpp;
     try x11.sendWithFds(sink, socket, &msg, &.{args.fd}, "DRI3 PixmapFromBuffer");
+}
+
+/// Imports the DRM timeline syncobj of `fd` as `syncobj`, on the server's
+/// device for the drawable's screen, for present.presentPixmapSynced. Passes
+/// the fd with x11.sendWithFds, whose requirements apply: `socket` must be the
+/// unix socket `sink.writer` writes to. Since version 1.4. Only implemented
+/// on Linux.
+pub fn importSyncobj(
+    sink: *x11.RequestSink,
+    socket: std.posix.fd_t,
+    ext_opcode: u8,
+    syncobj: Syncobj,
+    drawable: x11.Drawable,
+    fd: std.posix.fd_t,
+) x11.SendWithFdsError!void {
+    if (builtin.os.tag != .linux) {
+        @compileError("dri3.importSyncobj is only implemented on Linux");
+    }
+    const msg_len =
+        2 // extension and command opcodes
+        + 2 // request length
+        + 4 // syncobj
+        + 4 // drawable
+    ;
+    var msg: [msg_len]u8 = undefined;
+    msg[0] = ext_opcode;
+    msg[1] = @backingInt(Opcode.import_syncobj);
+    std.mem.writeInt(u16, msg[2..4], msg_len >> 2, x11.native_endian);
+    std.mem.writeInt(u32, msg[4..8], @backingInt(syncobj), x11.native_endian);
+    std.mem.writeInt(u32, msg[8..12], @backingInt(drawable), x11.native_endian);
+    try x11.sendWithFds(sink, socket, &msg, &.{fd}, "DRI3 ImportSyncobj");
+}
+
+/// Frees what ImportSyncobj made, once the server's pending work with it is
+/// done. Since version 1.4.
+pub fn freeSyncobj(
+    sink: *x11.RequestSink,
+    ext_opcode: u8,
+    syncobj: Syncobj,
+) error{WriteFailed}!void {
+    const msg_len =
+        2 // extension and command opcodes
+        + 2 // request length
+        + 4 // syncobj
+    ;
+    var offset: usize = 0;
+    try x11.writeAll(sink.writer, &offset, &[_]u8{
+        ext_opcode,
+        @backingInt(Opcode.free_syncobj),
+    });
+    try x11.writeInt(sink.writer, &offset, u16, msg_len >> 2);
+    try x11.writeInt(sink.writer, &offset, u32, @backingInt(syncobj));
+    std.debug.assert(offset == msg_len);
+    sink.sequence +%= 1;
+}
+
+test importSyncobj {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    const sockets = try test_fds.socketpair(.{});
+    defer for (sockets) |socket| test_fds.closeFd(socket);
+    const memfd = try test_fds.memfd();
+    defer test_fds.closeFd(memfd);
+
+    var writer: std.Io.Writer = .fixed(&.{});
+    var sink: x11.RequestSink = .{ .writer = &writer };
+    try importSyncobj(
+        &sink,
+        sockets[0],
+        140,
+        @fromBackingInt(0x200003),
+        @fromBackingInt(0x400002),
+        memfd,
+    );
+    try std.testing.expectEqual(1, sink.sequence);
+
+    var msg: [12]u8 = undefined;
+    var received: test_fds.Received = .{};
+    defer received.close();
+    try received.recv(sockets[1], &msg);
+    try std.testing.expectEqual(msg.len, received.size);
+    try std.testing.expectEqual(1, received.fd_count);
+    try std.testing.expectEqual(try test_fds.inode(memfd), try test_fds.inode(received.fds[0]));
+    try std.testing.expectEqualSlices(u8, &.{ 140, 10 }, msg[0..2]);
+    try std.testing.expectEqual(3, std.mem.readInt(u16, msg[2..4], x11.native_endian));
+    try std.testing.expectEqual(0x200003, std.mem.readInt(u32, msg[4..8], x11.native_endian));
+    try std.testing.expectEqual(0x400002, std.mem.readInt(u32, msg[8..12], x11.native_endian));
+}
+
+test freeSyncobj {
+    var buffer: [8]u8 = undefined;
+    var writer: std.Io.Writer = .fixed(&buffer);
+    var sink: x11.RequestSink = .{ .writer = &writer };
+    try freeSyncobj(&sink, 140, @fromBackingInt(0x200003));
+    try std.testing.expectEqual(1, sink.sequence);
+    try std.testing.expectEqual(8, writer.end);
+    try std.testing.expectEqualSlices(u8, &.{ 140, 11 }, buffer[0..2]);
+    try std.testing.expectEqual(2, std.mem.readInt(u16, buffer[2..4], x11.native_endian));
+    try std.testing.expectEqual(0x200003, std.mem.readInt(u32, buffer[4..8], x11.native_endian));
 }
 
 test pixmapFromBuffers {

@@ -26,4 +26,14 @@ jobs:
         uses: marler8997/setup-anyzig@master
 
       - name: Build
-        run: zig build --summary all install test-non-interactive
+        if: runner.os != 'Linux'
+        run: zig build --summary all install test-unit
+
+      # the non-interactive examples need an X server
+      - name: Install Xvfb
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y xvfb
+
+      - name: Build and test with an X server
+        if: runner.os == 'Linux'
+        run: xvfb-run -a zig build --summary all install test-non-interactive

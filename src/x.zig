@@ -6260,6 +6260,21 @@ pub const stage3 = struct {
         // screen modifiers
     };
     comptime {
+        std.debug.assert(@sizeOf(present_QueryVersion) == 24);
+    }
+    pub const present_QueryVersion = extern struct {
+        major: u32,
+        minor: u32,
+        unused: [16]u8,
+    };
+    comptime {
+        std.debug.assert(@sizeOf(present_QueryCapabilities) == 24);
+    }
+    pub const present_QueryCapabilities = extern struct {
+        capabilities: present.Capabilities,
+        unused: [20]u8,
+    };
+    comptime {
         std.debug.assert(@sizeOf(present_CompleteNotify) == 28);
     }
     pub const present_CompleteNotify = extern struct {
@@ -6315,6 +6330,8 @@ const Read3Full = enum {
     fixes_QueryVersion,
     shm_QueryVersion,
     dri3_QueryVersion,
+    present_QueryVersion,
+    present_QueryCapabilities,
     present_CompleteNotify,
     present_IdleNotify,
     pub fn Type(self: Read3Full) type {

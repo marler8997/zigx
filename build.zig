@@ -15,17 +15,22 @@ pub fn createXtt(b: *std.Build, zigx_dep: *std.Build.Dependency, TrueType: *std.
 const Example = struct {
     name: []const u8,
     needs_text: bool = false,
+    /// Waits for a person, so only `zig build test` runs it, not
+    /// test-non-interactive.
+    interactive: bool = true,
+    linux_only: bool = false,
 };
 
 const examples = [_]Example{
     // ordered by what's easier to test first
-    .{ .name = "getserverfontnames" },
-    .{ .name = "queryfont" },
-    .{ .name = "dri3" },
+    .{ .name = "getserverfontnames", .interactive = false },
+    .{ .name = "queryfont", .interactive = false },
+    .{ .name = "dri3", .interactive = false },
     .{ .name = "hello" },
     .{ .name = "graphics" },
     .{ .name = "fontviewer" },
     .{ .name = "present" },
+    .{ .name = "syncobj", .interactive = false, .linux_only = true },
     .{ .name = "keys" },
     .{ .name = "input" },
     .{ .name = "draw" },
@@ -71,16 +76,26 @@ pub fn build(b: *std.Build) void {
         }),
     });
     const run_examples = b.addRunArtifact(examples_exe);
+    const run_non_interactive_examples = b.addRunArtifact(examples_exe);
 
     const test_step = b.step("test", "Run all tests and interactive examples)");
     test_step.dependOn(&run_examples.step);
+    const test_unit = b.step("test-unit", "Run unit tests, which need no X server");
+    const test_non_interactive = b.step(
+        "test-non-interactive",
+        "Run unit tests and the examples that need an X server but no person",
+    );
+    test_non_interactive.dependOn(test_unit);
+    test_non_interactive.dependOn(&run_non_interactive_examples.step);
+    test_step.dependOn(test_non_interactive);
 
     const build_examples_step = b.step("build-examples", "");
 
     const check = b.step("check", "Check if all examples compile");
-    inline for (examples) |example| {
+    for (examples) |example| {
+        if (example.linux_only and target.result.os.tag != .linux) continue;
         const example_mod = b.createModule(.{
-            .root_source_file = b.path("examples/" ++ example.name ++ ".zig"),
+            .root_source_file = b.path(b.fmt("examples/{s}.zig", .{example.name})),
             .optimize = optimize,
             .target = target,
             .single_threaded = true,
@@ -112,10 +127,11 @@ pub fn build(b: *std.Build) void {
         const install = b.addInstallArtifact(exe, .{});
         build_examples_step.dependOn(&install.step);
         b.getInstallStep().dependOn(&install.step);
-        b.step("build-" ++ example.name, "").dependOn(&install.step);
+        b.step(b.fmt("build-{s}", .{example.name}), "").dependOn(&install.step);
 
-        run_examples.addArtifactArg(exe);
-        run_examples.step.dependOn(&install.step);
+        const run_all = if (example.interactive) run_examples else run_non_interactive_examples;
+        run_all.addArtifactArg(exe);
+        run_all.step.dependOn(&install.step);
 
         const run = b.addRunArtifact(exe);
         run.step.dependOn(&install.step);
@@ -176,9 +192,6 @@ pub fn build(b: *std.Build) void {
         b.step("hellox11", "").dependOn(&run.step);
     }
 
-    const test_non_interactive = b.step("test-non-interactive", "Run unit tests (excluding interactive examples)");
-    test_step.dependOn(test_non_interactive);
-
     {
         const x_mod_with_target = b.createModule(.{
             .root_source_file = b.path("src/x.zig"),
@@ -188,7 +201,7 @@ pub fn build(b: *std.Build) void {
             .root_module = x_mod_with_target,
         });
         const run = b.addRunArtifact(unit_tests);
-        test_non_interactive.dependOn(&run.step);
+        test_unit.dependOn(&run.step);
     }
 
     {
@@ -207,7 +220,7 @@ pub fn build(b: *std.Build) void {
         });
         const install = b.addInstallArtifact(xauth_exe, .{});
         b.step("install-xauth", "").dependOn(&install.step);
-        test_non_interactive.dependOn(&install.step);
+        test_unit.dependOn(&install.step);
 
         const run = b.addRunArtifact(xauth_exe);
         run.step.dependOn(&install.step);
